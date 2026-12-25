@@ -5,6 +5,7 @@
 #include "tray.h"
 #include "ui_window.h"
 #include "overlay.h"
+#include "toast.h"
 #include "watchdog.h"
 
 #include <gdiplus.h>
@@ -32,6 +33,7 @@ CaptureEngine   g_capture;
 TrayManager     g_tray;
 SettingsWindow  g_ui;
 OverlayWindow   g_overlay;
+ToastWindow     g_toast;
 
 // Share button state machine (deduplicated across GameInput / RawInput / XInput)
 bool      g_srcDown[3]     = {false, false, false};
@@ -234,12 +236,12 @@ void TerminateForegroundGame(DWORD pid, const std::wstring& displayName) {
         if (err == ERROR_ACCESS_DENIED) {
             g_lastEvent = L"结束进程失败（权限不足，目标可能以管理员运行或受反作弊保护）：" + label;
             if (g_cfg.showNotifications) {
-                g_tray.ShowBalloon(L"结束游戏失败", L"权限不足，目标可能以管理员运行或受反作弊保护：" + label, NIIF_ERROR);
+                g_toast.ShowStatus(ToastKind::Error, L"结束游戏失败", L"权限不足或受反作弊保护：" + label);
             }
         } else {
             g_lastEvent = L"结束进程失败（进程可能已退出）：" + label;
             if (g_cfg.showNotifications) {
-                g_tray.ShowBalloon(L"结束游戏失败", L"无法打开目标进程（可能已退出）：" + label, NIIF_ERROR);
+                g_toast.ShowStatus(ToastKind::Error, L"结束游戏失败", L"目标进程可能已退出：" + label);
             }
         }
         RefreshUiAndTray();
@@ -252,12 +254,12 @@ void TerminateForegroundGame(DWORD pid, const std::wstring& displayName) {
     if (ok) {
         g_lastEvent = L"已结束前台进程：" + label;
         if (g_cfg.showNotifications) {
-            g_tray.ShowBalloon(L"已结束游戏进程", label);
+            g_toast.ShowStatus(ToastKind::Success, L"已结束游戏进程", label);
         }
     } else {
         g_lastEvent = L"强制结束进程失败：" + label;
         if (g_cfg.showNotifications) {
-            g_tray.ShowBalloon(L"结束游戏失败", L"系统拒绝结束该进程：" + label, NIIF_ERROR);
+            g_toast.ShowStatus(ToastKind::Error, L"结束游戏失败", L"系统拒绝结束：" + label);
         }
     }
     RefreshUiAndTray();
@@ -294,12 +296,15 @@ void ToggleRecording() {
         if (g_capture.StartRecording(g_hHostWnd, g_cfg.saveDir, g_cfg.recordFps, g_cfg.recordSystemAudio)) {
             g_lastEvent = L"已开始录屏，再次长按分享键或通过浮层停止";
             if (g_cfg.showNotifications) {
-                g_tray.ShowBalloon(L"开始录屏", L"正在录制屏幕，再次长按分享键或通过浮层停止并保存 MP4。");
+                g_toast.ShowStatus(ToastKind::Recording, L"开始录屏", L"再次长按分享键或通过浮层停止");
             }
             RefreshUiAndTray();
         } else {
             g_lastEvent = L"启动录屏失败";
             g_ui.SetLastEvent(g_lastEvent);
+            if (g_cfg.showNotifications) {
+                g_toast.ShowStatus(ToastKind::Error, L"启动录屏失败", L"请检查保存目录权限或视频编码器");
+            }
         }
     }
 }
@@ -310,6 +315,7 @@ void OpenSaveFolder() {
 }
 
 void RequestCleanExit() {
+    g_toast.Dismiss();
     g_overlay.Hide();
     g_capture.StopRecordingAndWait();
     PostQuitMessage(0);
@@ -457,12 +463,12 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 std::wstring fn = ExtractFileName(text);
                 g_lastEvent = L"已保存截图：" + fn;
                 if (g_cfg.showNotifications) {
-                    g_tray.ShowBalloon(L"截图已保存", fn);
+                    g_toast.ShowScreenshotSaved(L"截图已保存", fn, text);
                 }
             } else {
                 g_lastEvent = L"截图失败：" + text;
                 if (g_cfg.showNotifications) {
-                    g_tray.ShowBalloon(L"截图失败", text, NIIF_ERROR);
+                    g_toast.ShowStatus(ToastKind::Error, L"截图失败", text);
                 }
             }
             RefreshUiAndTray();
@@ -478,12 +484,19 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 std::wstring fn = ExtractFileName(text);
                 g_lastEvent = L"录屏已保存：" + fn;
                 if (g_cfg.showNotifications) {
-                    g_tray.ShowBalloon(L"录屏已保存", fn);
+                    int tw = 0, th = 0;
+                    uint64_t durSecs = 0;
+                    std::vector<uint8_t> thumbBgra;
+                    if (g_capture.TakeLastRecThumbnail(tw, th, thumbBgra, durSecs)) {
+                        g_toast.ShowVideoSaved(L"录屏已保存", fn, text, tw, th, thumbBgra, durSecs);
+                    } else {
+                        g_toast.ShowStatus(ToastKind::Success, L"录屏已保存", fn, text);
+                    }
                 }
             } else {
                 g_lastEvent = L"录屏失败：" + text;
                 if (g_cfg.showNotifications) {
-                    g_tray.ShowBalloon(L"录屏失败", text, NIIF_ERROR);
+                    g_toast.ShowStatus(ToastKind::Error, L"录屏失败", text);
                 }
             }
             RefreshUiAndTray();
@@ -709,11 +722,12 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     ovCb.onExitApp         = []() { RequestCleanExit(); };
     ovCb.onClosed          = []() { UpdateTimersForCurrentState(); };
     g_overlay.Create(g_hInst, std::move(ovCb));
+    g_toast.Create(g_hInst);
 
     if (recoveredFromCrash) {
         g_lastEvent = L"程序异常后已由守护进程自动拉起并恢复监听";
         if (g_cfg.showNotifications) {
-            g_tray.ShowBalloon(L"已自动恢复运行", L"守护进程检测到异常并已自动重启，手柄监听正常。");
+            g_toast.ShowStatus(ToastKind::Success, L"已自动恢复运行", L"守护进程已自动重启并恢复手柄监听");
         }
     }
 
@@ -730,6 +744,7 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     }
 
     // Clean teardown
+    g_toast.Destroy();
     g_overlay.Destroy();
     g_capture.StopRecordingAndWait();
     g_ui.Destroy();

@@ -823,10 +823,13 @@ void CaptureEngine::RecorderThreadProc(HWND notifyHwnd, std::wstring outPath, HM
         std::memset(nv12.data() + static_cast<size_t>(encW) * encH, 128, static_cast<size_t>(encW) * encH / 2);
 
         // Grab an immediate initial frame via GDI so even a static desktop isn't black at t=0
+        int lastBgraW = 0, lastBgraH = 0;
         {
             int gw = 0, gh = 0;
             if (CaptureMonitorGDI(targetMon, bgra, gw, gh) && gw >= encW && gh >= encH) {
                 BgraToNv12(bgra.data(), gw, gh, encW, encH, nv12.data());
+                lastBgraW = gw;
+                lastBgraH = gh;
             }
         }
 
@@ -889,6 +892,8 @@ void CaptureEngine::RecorderThreadProc(HWND notifyHwnd, std::wstring outPath, HM
 
             if (gotNewBgra && capW >= encW && capH >= encH) {
                 BgraToNv12(bgra.data(), capW, capH, encW, encH, nv12.data());
+                lastBgraW = capW;
+                lastBgraH = capH;
             }
 
             // Write video sample
@@ -958,6 +963,45 @@ void CaptureEngine::RecorderThreadProc(HWND notifyHwnd, std::wstring outPath, HM
         if (SUCCEEDED(finHr) && writtenFrames > 0) {
             ok = true;
             finishMsg = outPath;
+
+            // Downsample a crisp 240x135 16:9 thumbnail from the captured BGRA buffer for the dark toast
+            const uint64_t durSecs = GetRecordingElapsedSeconds();
+            constexpr int TW = 240;
+            constexpr int TH = 135;
+            std::vector<uint8_t> thumb;
+            if (lastBgraW > 0 && lastBgraH > 0 &&
+                bgra.size() >= static_cast<size_t>(lastBgraW) * lastBgraH * 4) {
+                thumb.resize(static_cast<size_t>(TW) * TH * 4);
+                const double srcRatio = static_cast<double>(lastBgraW) / static_cast<double>(lastBgraH);
+                const double dstRatio = static_cast<double>(TW) / static_cast<double>(TH);
+                double cropW = lastBgraW, cropH = lastBgraH, cropX = 0.0, cropY = 0.0;
+                if (srcRatio > dstRatio) {
+                    cropW = lastBgraH * dstRatio;
+                    cropX = (lastBgraW - cropW) * 0.5;
+                } else {
+                    cropH = lastBgraW / dstRatio;
+                    cropY = (lastBgraH - cropH) * 0.5;
+                }
+                for (int y = 0; y < TH; ++y) {
+                    int sy = std::min(lastBgraH - 1, std::max(0, static_cast<int>(cropY + (y + 0.5) * cropH / TH)));
+                    const uint8_t* srcRow = bgra.data() + static_cast<size_t>(sy) * lastBgraW * 4;
+                    uint8_t* dstRow = thumb.data() + static_cast<size_t>(y) * TW * 4;
+                    for (int x = 0; x < TW; ++x) {
+                        int sx = std::min(lastBgraW - 1, std::max(0, static_cast<int>(cropX + (x + 0.5) * cropW / TW)));
+                        dstRow[x * 4 + 0] = srcRow[sx * 4 + 0];
+                        dstRow[x * 4 + 1] = srcRow[sx * 4 + 1];
+                        dstRow[x * 4 + 2] = srcRow[sx * 4 + 2];
+                        dstRow[x * 4 + 3] = 255;
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(m_thumbMutex);
+                m_thumbW         = thumb.empty() ? 0 : TW;
+                m_thumbH         = thumb.empty() ? 0 : TH;
+                m_lastRecDurSecs = durSecs;
+                m_thumbBgra      = std::move(thumb);
+            }
         } else {
             DeleteFileW(outPath.c_str());
             finishMsg = L"保存录屏 MP4 失败";
@@ -974,4 +1018,21 @@ void CaptureEngine::RecorderThreadProc(HWND notifyHwnd, std::wstring outPath, HM
             delete heapMsg;
         }
     }
+}
+
+bool CaptureEngine::TakeLastRecThumbnail(int& outW, int& outH, std::vector<uint8_t>& outBgra, uint64_t& outDurSecs) {
+    std::lock_guard<std::mutex> lk(m_thumbMutex);
+    outDurSecs = m_lastRecDurSecs;
+    if (m_thumbW <= 0 || m_thumbH <= 0 || m_thumbBgra.empty()) {
+        outW = 0;
+        outH = 0;
+        outBgra.clear();
+        return false;
+    }
+    outW    = m_thumbW;
+    outH    = m_thumbH;
+    outBgra = std::move(m_thumbBgra);
+    m_thumbW = 0;
+    m_thumbH = 0;
+    return true;
 }

@@ -9,6 +9,7 @@ SRCS     := src/main.cpp \
             src/tray.cpp \
             src/ui_window.cpp \
             src/overlay.cpp \
+            src/toast.cpp \
             src/watchdog.cpp
 
 OBJS     := $(SRCS:.cpp=.o)

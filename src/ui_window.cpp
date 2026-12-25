@@ -9,8 +9,9 @@
 
 namespace {
 
-constexpr float LOGICAL_W = 520.0f;
-constexpr float LOGICAL_H = 696.0f;
+constexpr float LOGICAL_W           = 436.0f;
+constexpr float LOGICAL_H_COLLAPSED = 464.0f;
+constexpr float LOGICAL_H_EXPANDED  = 648.0f;
 constexpr wchar_t SETTINGS_WND_CLASS[] = L"XboxShareCap_ModernSettingsWnd";
 
 // DWM attributes (define locally for MinGW header compatibility)
@@ -252,6 +253,34 @@ void DrawToggleSwitch(Gdiplus::Graphics& g, float x, float y, float w, float h, 
     g.FillEllipse(&knob, kx, ky, knobD, knobD);
 }
 
+void DrawChevron(Gdiplus::Graphics& g, float cx, float cy, float s, bool up, const Gdiplus::Color& col) {
+    Gdiplus::Pen pen(col, std::max(1.5f, s * 0.16f));
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+    const float dx = s * 0.44f;
+    const float dy = s * 0.24f * (up ? -1.0f : 1.0f);
+    Gdiplus::PointF pts[3] = {
+        { cx - dx, cy - dy * 0.5f },
+        { cx,      cy + dy * 0.8f },
+        { cx + dx, cy - dy * 0.5f },
+    };
+    g.DrawLines(&pen, pts, 3);
+}
+
+std::wstring ShortFolderDisplay(const std::wstring& fullPath) {
+    if (fullPath.empty()) return L"未设置";
+    std::wstring trimmed = fullPath;
+    while (trimmed.size() > 3 && (trimmed.back() == L'\\' || trimmed.back() == L'/')) {
+        trimmed.pop_back();
+    }
+    size_t pos = trimmed.find_last_of(L"\\/");
+    if (pos != std::wstring::npos && pos + 1 < trimmed.size()) {
+        return trimmed.substr(pos + 1);
+    }
+    return trimmed;
+}
+
 } // namespace
 
 SettingsWindow::~SettingsWindow() {
@@ -283,14 +312,13 @@ bool SettingsWindow::Create(HINSTANCE hInst, HWND /*ownerOrParent*/, HICON appIc
     // Center on primary monitor work area
     RECT wa{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    // Estimate initial DPI from primary screen
     HDC hdc = GetDC(nullptr);
     m_dpi = hdc ? static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSX)) : 96;
     if (hdc) ReleaseDC(nullptr, hdc);
     if (m_dpi < 72) m_dpi = 96;
 
     int winW = Si(LOGICAL_W);
-    int winH = Si(LOGICAL_H);
+    int winH = Si(CurrentLogicalH());
     int posX = wa.left + ((wa.right - wa.left) - winW) / 2;
     int posY = wa.top  + ((wa.bottom - wa.top) - winH) / 2;
 
@@ -332,14 +360,22 @@ void SettingsWindow::ApplyDwmStyle() {
     DwmExtendFrameIntoClientArea(m_hwnd, &m);
 }
 
+float SettingsWindow::CurrentLogicalH() const {
+    return m_advancedOpen ? LOGICAL_H_EXPANDED : LOGICAL_H_COLLAPSED;
+}
+
+void SettingsWindow::ResizeToFit() {
+    if (!m_hwnd) return;
+    SetWindowPos(m_hwnd, nullptr, 0, 0, Si(LOGICAL_W), Si(CurrentLogicalH()),
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
 void SettingsWindow::UpdateDpi(UINT newDpi) {
     if (newDpi < 72) newDpi = 96;
     if (newDpi != m_dpi) {
         m_dpi = newDpi;
-        if (m_hwnd) {
-            SetWindowPos(m_hwnd, nullptr, 0, 0, Si(LOGICAL_W), Si(LOGICAL_H),
-                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
+        ResizeToFit();
     }
 }
 
@@ -475,7 +511,7 @@ LRESULT SettingsWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
             m_dpi = newDpi >= 72 ? newDpi : 96;
             if (suggested) {
                 SetWindowPos(m_hwnd, nullptr, suggested->left, suggested->top,
-                             Si(LOGICAL_W), Si(LOGICAL_H), SWP_NOZORDER | SWP_NOACTIVATE);
+                             Si(LOGICAL_W), Si(CurrentLogicalH()), SWP_NOZORDER | SWP_NOACTIVATE);
             }
             InvalidateRect(m_hwnd, nullptr, FALSE);
             return 0;
@@ -645,6 +681,12 @@ void SettingsWindow::OnClick(HitId id) {
             configDirty = true;
             break;
 
+        case HitId::RowToggleAdvanced:
+            m_advancedOpen = !m_advancedOpen;
+            m_hoverId = HitId::None;
+            ResizeToFit();
+            return;
+
         case HitId::SegFps30:
             if (m_cfg.recordFps != 30) { m_cfg.recordFps = 30; configDirty = true; }
             break;
@@ -720,36 +762,41 @@ void SettingsWindow::OnPaint() {
 
         const float sc = static_cast<float>(m_dpi) / 96.0f;
 
-        // Typography (Microsoft YaHei UI for sharp Chinese + Latin)
+        // Clean Typography
         Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
-        Gdiplus::Font fHeader   (&ff, S(14.5f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fHeroTitle(&ff, S(16.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fSection  (&ff, S(12.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fRowTitle (&ff, S(13.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font fSub      (&ff, S(11.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font fPill     (&ff, S(11.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font fBtn      (&ff, S(13.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fBtnNorm  (&ff, S(12.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font fHeader  (&ff, S(14.5f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
+        Gdiplus::Font fStatus  (&ff, S(14.5f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
+        Gdiplus::Font fRowTitle(&ff, S(13.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font fSub     (&ff, S(11.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font fPill    (&ff, S(11.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font fBtn     (&ff, S(13.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
+        Gdiplus::Font fBtnNorm (&ff, S(12.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
         Gdiplus::StringFormat sfLeft;
         sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
         sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sfLeft.SetTrimming(Gdiplus::StringTrimmingEllipsisPath);
+        sfLeft.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
         sfLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+        Gdiplus::StringFormat sfRight;
+        sfRight.SetAlignment(Gdiplus::StringAlignmentFar);
+        sfRight.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sfRight.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+        sfRight.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
 
         Gdiplus::StringFormat sfCenter;
         sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
         sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
         sfCenter.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
 
-        // Background + subtle ambient top-left emerald radial glow
+        // Background + subtle ambient top-left emerald/crimson radial glow
         g.Clear(COL_BG);
         {
             Gdiplus::GraphicsPath gp;
-            gp.AddEllipse(-S(60), -S(90), S(380), S(280));
+            gp.AddEllipse(-S(70), -S(90), S(320), S(230));
             Gdiplus::PathGradientBrush pgb(&gp);
-            Gdiplus::Color centerGlow = m_recording ? Gdiplus::Color(28, 239, 68, 68)
-                                                    : Gdiplus::Color(24, 34, 197, 94);
+            Gdiplus::Color centerGlow = m_recording ? Gdiplus::Color(26, 239, 68, 68)
+                                                    : Gdiplus::Color(22, 34, 197, 94);
             pgb.SetCenterColor(centerGlow);
             Gdiplus::Color edgeCols[1] = { Gdiplus::Color(0, 14, 17, 22) };
             INT cnt = 1;
@@ -760,25 +807,21 @@ void SettingsWindow::OnPaint() {
         const float padX  = S(20);
         const float cardW = static_cast<float>(W) - padX * 2.0f;
 
+        Gdiplus::SolidBrush priBrush(COL_TEXT_PRI);
+        Gdiplus::SolidBrush secBrush(COL_TEXT_SEC);
+        Gdiplus::SolidBrush mutedBrush(COL_TEXT_MUTED);
+        Gdiplus::Pen borderPen(COL_BORDER, S(1.0f));
+        Gdiplus::Pen divPen(COL_DIVIDER, S(1.0f));
+
         // ====================================================================
-        // 1. Custom Modern Header (0 .. 56)
+        // 1. Minimal Header (0 .. 54)
         // ====================================================================
         {
-            DrawShareBadgeIcon(g, padX, S(15), S(26));
+            DrawShareBadgeIcon(g, padX, S(15), S(24));
+            g.DrawString(APP_NAME, -1, &fHeader,
+                         Gdiplus::RectF(padX + S(34), S(12), S(180), S(30)), &sfLeft, &priBrush);
 
-            Gdiplus::SolidBrush priBrush(COL_TEXT_PRI);
-            Gdiplus::RectF titleBounds;
-            g.MeasureString(APP_TITLE, -1, &fHeader, Gdiplus::PointF(0, 0), &titleBounds);
-            g.DrawString(APP_TITLE, -1, &fHeader,
-                         Gdiplus::RectF(padX + S(36), S(12), titleBounds.Width + S(8), S(32)), &sfLeft, &priBrush);
-
-            DrawPillBadge(g, L"LTSC · 纯离线", fPill,
-                          padX + S(36) + titleBounds.Width + S(8), S(18), S(20),
-                          Gdiplus::Color(255, 28, 35, 45), COL_TEXT_SEC,
-                          false, COL_GREEN, sc);
-
-            // Header window buttons (Minimize to tray & Hide to tray)
-            const float btnS = S(30);
+            const float btnS   = S(28);
             const float closeX = static_cast<float>(W) - padX - btnS;
             const float minX   = closeX - btnS - S(6);
             const float btnY   = S(13);
@@ -791,17 +834,17 @@ void SettingsWindow::OnPaint() {
                     FillRoundRect(g, hb, bx, btnY, btnS, btnS, S(8));
                 }
                 Gdiplus::Color ic = (m_hoverId == id && isClose) ? COL_TEXT_PRI : COL_TEXT_SEC;
-                Gdiplus::Pen p(ic, S(1.6f));
+                Gdiplus::Pen p(ic, S(1.5f));
                 p.SetStartCap(Gdiplus::LineCapRound);
                 p.SetEndCap(Gdiplus::LineCapRound);
                 float cx = bx + btnS * 0.5f;
                 float cy = btnY + btnS * 0.5f;
                 if (isClose) {
-                    float d = S(4.5f);
+                    float d = S(4.2f);
                     g.DrawLine(&p, cx - d, cy - d, cx + d, cy + d);
                     g.DrawLine(&p, cx + d, cy - d, cx - d, cy + d);
                 } else {
-                    float d = S(5.0f);
+                    float d = S(4.8f);
                     g.DrawLine(&p, cx - d, cy + S(1), cx + d, cy + S(1));
                 }
             };
@@ -810,52 +853,43 @@ void SettingsWindow::OnPaint() {
         }
 
         // ====================================================================
-        // 2. Hero Controller Status Card (y = 64, h = 122)
+        // 2. Slim Controller Status Card (y = 60, h = 64)
         // ====================================================================
         {
-            const float cy = S(64);
-            const float ch = S(122);
-            const float cr = S(18);
+            const float cy = S(60);
+            const float ch = S(64);
+            const float cr = S(16);
 
             Gdiplus::SolidBrush cardBrush(COL_CARD);
             FillRoundRect(g, cardBrush, padX, cy, cardW, ch, cr);
 
-            Gdiplus::Color borderCol = COL_BORDER;
-            if (m_recording) borderCol = COL_RED_BDR;
-            else if (m_status.connected) borderCol = COL_GREEN_BDR;
-            Gdiplus::Pen borderPen(borderCol, S(1.1f));
-            DrawRoundRect(g, borderPen, padX, cy, cardW, ch, cr);
+            Gdiplus::Color bCol = COL_BORDER;
+            if (m_recording) bCol = COL_RED_BDR;
+            else if (m_status.connected) bCol = COL_GREEN_BDR;
+            Gdiplus::Pen statusPen(bCol, S(1.05f));
+            DrawRoundRect(g, statusPen, padX, cy, cardW, ch, cr);
 
-            // Left controller squircle icon + glowing status dot
-            const float boxS = S(58);
-            const float boxX = padX + S(16);
+            // Clean icon box + live dot
+            const float boxS = S(38);
+            const float boxX = padX + S(14);
             const float boxY = cy + (ch - boxS) * 0.5f;
             Gdiplus::Color iconBg = m_recording ? COL_RED_BG : (m_status.connected ? COL_GREEN_BG : COL_INPUT_BG);
-            Gdiplus::SolidBrush iconBgBrush(iconBg);
-            FillRoundRect(g, iconBgBrush, boxX, boxY, boxS, boxS, S(15));
+            Gdiplus::SolidBrush ib(iconBg);
+            FillRoundRect(g, ib, boxX, boxY, boxS, boxS, S(11));
 
             Gdiplus::Color iconFg = m_recording ? COL_RED : (m_status.connected ? COL_TEXT_PRI : COL_TEXT_MUTED);
-            DrawControllerVectorIcon(g, boxX + boxS * 0.5f, boxY + boxS * 0.5f, S(36), iconFg);
+            DrawControllerVectorIcon(g, boxX + boxS * 0.5f, boxY + boxS * 0.5f, S(24), iconFg);
 
-            // Glowing live status indicator dot on bottom-right corner of icon box
             Gdiplus::Color dotCol = m_recording ? COL_RED : (m_status.connected ? COL_GREEN : COL_TEXT_MUTED);
-            const float dotR = S(6.5f);
-            const float dotX = boxX + boxS - S(3);
-            const float dotY = boxY + boxS - S(3);
-            if (m_recording || m_status.connected) {
-                Gdiplus::SolidBrush glow(Gdiplus::Color(70, dotCol.GetR(), dotCol.GetG(), dotCol.GetB()));
-                g.FillEllipse(&glow, dotX - dotR * 1.65f, dotY - dotR * 1.65f, dotR * 3.3f, dotR * 3.3f);
-            }
-            Gdiplus::SolidBrush dotRing(COL_CARD);
-            g.FillEllipse(&dotRing, dotX - dotR * 1.25f, dotY - dotR * 1.25f, dotR * 2.5f, dotR * 2.5f);
-            Gdiplus::SolidBrush dotFill(dotCol);
-            g.FillEllipse(&dotFill, dotX - dotR * 0.85f, dotY - dotR * 0.85f, dotR * 1.7f, dotR * 1.7f);
+            const float dotR = S(4.8f);
+            const float dotX = boxX + boxS - S(2);
+            const float dotY = boxY + boxS - S(2);
+            Gdiplus::SolidBrush ringB(COL_CARD);
+            g.FillEllipse(&ringB, dotX - dotR * 1.35f, dotY - dotR * 1.35f, dotR * 2.7f, dotR * 2.7f);
+            Gdiplus::SolidBrush dotB(dotCol);
+            g.FillEllipse(&dotB, dotX - dotR * 0.85f, dotY - dotR * 0.85f, dotR * 1.7f, dotR * 1.7f);
 
-            // Right text stack
-            const float tx = boxX + boxS + S(16);
-            const float tw = padX + cardW - tx - S(14);
-
-            // Headline + Transport badge
+            // Single crisp status title
             std::wstring headline;
             Gdiplus::Color headCol = COL_TEXT_PRI;
             if (m_recording) {
@@ -864,236 +898,246 @@ void SettingsWindow::OnPaint() {
                          static_cast<unsigned long long>(m_recSecs / 60),
                          static_cast<unsigned long long>(m_recSecs % 60));
                 headline = tbuf;
-                headCol = COL_RED;
+                headCol  = COL_RED;
             } else if (m_status.connected) {
                 headline = (m_status.connectedCount > 1)
-                    ? (L"已连接 " + std::to_wstring(m_status.connectedCount) + L" 个 Xbox 手柄")
+                    ? (L"已连接 " + std::to_wstring(m_status.connectedCount) + L" 个手柄")
                     : L"Xbox 手柄已连接";
             } else {
-                headline = L"等待 Xbox 手柄连接...";
-                headCol = Gdiplus::Color(255, 203, 213, 225);
+                headline = L"等待手柄连接";
+                headCol  = COL_TEXT_SEC;
             }
 
-            Gdiplus::SolidBrush headBrush(headCol);
-            g.DrawString(headline.c_str(), -1, &fHeroTitle,
-                         Gdiplus::RectF(tx, cy + S(15), tw, S(26)), &sfLeft, &headBrush);
+            // Right single transport pill
+            std::wstring pillText = L"未连接";
+            Gdiplus::Color pillBg = COL_INPUT_BG;
+            Gdiplus::Color pillFg = COL_TEXT_MUTED;
+            if (m_recording) {
+                pillText = L"REC";
+                pillBg   = COL_RED_BG;
+                pillFg   = COL_RED;
+            } else if (m_status.connected) {
+                pillText = m_status.deviceHint.empty() ? L"已就绪" : m_status.deviceHint;
+                pillBg   = COL_GREEN_BG;
+                pillFg   = COL_GREEN;
+            }
 
-            // Status pills row (Transport + Input backend + Watchdog status)
-            float pillX = tx;
-            const float pillY = cy + S(49);
+            Gdiplus::RectF pb;
+            g.MeasureString(pillText.c_str(), -1, &fPill, Gdiplus::PointF(0, 0), &pb);
+            const float pillW = pb.Width + S(18);
             const float pillH = S(22);
+            const float pillX = padX + cardW - S(14) - pillW;
+            const float pillY = cy + (ch - pillH) * 0.5f;
+            DrawPillBadge(g, pillText, fPill, pillX, pillY, pillH, pillBg, pillFg, false, pillFg, sc);
 
-            if (m_status.connected && !m_status.deviceHint.empty()) {
-                pillX += DrawPillBadge(g, m_status.deviceHint, fPill, pillX, pillY, pillH,
-                                       COL_GREEN_BG, COL_GREEN, false, COL_GREEN, sc) + S(6);
-            }
-
-            if (m_status.gameInputActive) {
-                pillX += DrawPillBadge(g, L"GameInput 监听", fPill, pillX, pillY, pillH,
-                                       COL_GREEN_BG, COL_GREEN, true, COL_GREEN, sc) + S(6);
-            } else if (m_status.rawInputActive) {
-                std::wstring lbl = m_status.gameInputMissing
-                    ? L"蓝牙 HID (无 GameInput)" : L"HID 监听";
-                Gdiplus::Color bg = m_status.viaUsbOrAdapter ? COL_AMBER_BG : COL_GREEN_BG;
-                Gdiplus::Color fg = m_status.viaUsbOrAdapter ? COL_AMBER    : COL_GREEN;
-                pillX += DrawPillBadge(g, lbl, fPill, pillX, pillY, pillH,
-                                       bg, fg, true, fg, sc) + S(6);
-            } else {
-                pillX += DrawPillBadge(g, L"监听未初始化", fPill, pillX, pillY, pillH,
-                                       COL_AMBER_BG, COL_AMBER, true, COL_AMBER, sc) + S(6);
-            }
-
-            if (m_status.watchdogActive) {
-                DrawPillBadge(g, L"崩溃守护", fPill, pillX, pillY, pillH,
-                              COL_CYAN_BG, COL_CYAN, true, COL_CYAN, sc);
-            }
-
-            // Live last-event / guide line
-            Gdiplus::SolidBrush secBrush(COL_TEXT_SEC);
-            g.DrawString(m_lastEvent.c_str(), -1, &fSub,
-                         Gdiplus::RectF(tx, cy + S(82), tw, S(24)), &sfLeft, &secBrush);
+            const float tx = boxX + boxS + S(13);
+            const float tw = pillX - tx - S(8);
+            Gdiplus::SolidBrush headBrush(headCol);
+            g.DrawString(headline.c_str(), -1, &fStatus,
+                         Gdiplus::RectF(tx, cy, tw, ch), &sfLeft, &headBrush);
         }
 
         // ====================================================================
-        // 3. Save Location Card (y = 200, h = 86)
+        // 3. Clean Primary Settings Card (y = 136, 4 rows x 50 = 200)
         // ====================================================================
         {
-            const float cy = S(200);
-            const float ch = S(86);
-            const float cr = S(16);
-
-            Gdiplus::SolidBrush cardBrush(COL_CARD);
-            FillRoundRect(g, cardBrush, padX, cy, cardW, ch, cr);
-            Gdiplus::Pen borderPen(COL_BORDER, S(1.0f));
-            DrawRoundRect(g, borderPen, padX, cy, cardW, ch, cr);
-
-            Gdiplus::SolidBrush secTitle(COL_TEXT_PRI);
-            g.DrawString(L"保存位置", -1, &fSection,
-                         Gdiplus::RectF(padX + S(16), cy + S(10), S(80), S(20)), &sfLeft, &secTitle);
-
-            Gdiplus::SolidBrush mutedBrush(COL_TEXT_MUTED);
-            g.DrawString(L"截图 (PNG) 与录屏 (MP4) 均保存至此文件夹", -1, &fSub,
-                         Gdiplus::RectF(padX + S(84), cy + S(10), cardW - S(100), S(20)), &sfLeft, &mutedBrush);
-
-            const float btnOpenW   = S(54);
-            const float btnBrowseW = S(58);
-            const float gap        = S(8);
-            const float fieldY     = cy + S(38);
-            const float fieldH     = S(34);
-            const float fieldX     = padX + S(16);
-            const float fieldW     = cardW - S(32) - btnBrowseW - btnOpenW - gap * 2.0f;
-
-            // Dark rounded path input display
-            Gdiplus::SolidBrush inBrush(COL_INPUT_BG);
-            FillRoundRect(g, inBrush, fieldX, fieldY, fieldW, fieldH, S(10));
-            DrawRoundRect(g, borderPen, fieldX, fieldY, fieldW, fieldH, S(10));
-
-            Gdiplus::SolidBrush pathText(COL_TEXT_PRI);
-            g.DrawString(m_cfg.saveDir.c_str(), -1, &fSub,
-                         Gdiplus::RectF(fieldX + S(11), fieldY, fieldW - S(22), fieldH), &sfLeft, &pathText);
-
-            auto drawSmallBtn = [&](HitId id, float bx, float bw, const wchar_t* label) {
-                addHit(id, bx, fieldY, bw, fieldH);
-                Gdiplus::Color bg = (m_downId == id) ? COL_BTN_PRESS
-                                  : (m_hoverId == id ? COL_BTN_HOVER : COL_BTN_TONAL);
-                Gdiplus::SolidBrush b(bg);
-                FillRoundRect(g, b, bx, fieldY, bw, fieldH, S(10));
-                Gdiplus::SolidBrush t(COL_TEXT_PRI);
-                g.DrawString(label, -1, &fBtnNorm, Gdiplus::RectF(bx, fieldY, bw, fieldH), &sfCenter, &t);
-            };
-            drawSmallBtn(HitId::BtnBrowse,  fieldX + fieldW + gap, btnBrowseW, L"更改");
-            drawSmallBtn(HitId::BtnOpenDir, fieldX + fieldW + gap + btnBrowseW + gap, btnOpenW, L"打开");
-        }
-
-        // ====================================================================
-        // 4. Modern Toggle Switches Card (y = 300, h = 216)
-        // ====================================================================
-        {
-            const float cy   = S(300);
-            const float rowH = S(54);
+            const float cy   = S(136);
+            const float rowH = S(50);
             const float ch   = rowH * 4.0f;
             const float cr   = S(16);
 
             Gdiplus::SolidBrush cardBrush(COL_CARD);
             FillRoundRect(g, cardBrush, padX, cy, cardW, ch, cr);
-            Gdiplus::Pen borderPen(COL_BORDER, S(1.0f));
 
-            struct ToggleRow {
-                HitId       id;
+            // Row 0: Save Folder (compact folder pill to open + "更改" button)
+            {
+                const float ry = cy;
+                g.DrawString(L"保存位置", -1, &fRowTitle,
+                             Gdiplus::RectF(padX + S(16), ry, S(86), rowH), &sfLeft, &priBrush);
+
+                const float btnW = S(50);
+                const float btnH = S(28);
+                const float btnX = padX + cardW - S(14) - btnW;
+                const float btnY = ry + (rowH - btnH) * 0.5f;
+
+                addHit(HitId::BtnBrowse, btnX, btnY, btnW, btnH);
+                Gdiplus::Color bCol = (m_downId == HitId::BtnBrowse) ? COL_BTN_PRESS
+                                    : (m_hoverId == HitId::BtnBrowse ? COL_BTN_HOVER : COL_BTN_TONAL);
+                Gdiplus::SolidBrush bb(bCol);
+                FillRoundRect(g, bb, btnX, btnY, btnW, btnH, S(9));
+                g.DrawString(L"更改", -1, &fSub, Gdiplus::RectF(btnX, btnY, btnW, btnH), &sfCenter, &priBrush);
+
+                // Clickable short folder name pill (click opens folder)
+                const float dirX = padX + S(104);
+                const float dirW = btnX - dirX - S(8);
+                addHit(HitId::BtnOpenDir, dirX, btnY, dirW, btnH);
+                if (m_hoverId == HitId::BtnOpenDir) {
+                    Gdiplus::SolidBrush hb(COL_CARD_HOVER);
+                    FillRoundRect(g, hb, dirX, btnY, dirW, btnH, S(9));
+                }
+                std::wstring shortDir = ShortFolderDisplay(m_cfg.saveDir);
+                g.DrawString(shortDir.c_str(), -1, &fSub,
+                             Gdiplus::RectF(dirX + S(6), btnY, dirW - S(12), btnH),
+                             &sfRight, (m_hoverId == HitId::BtnOpenDir) ? &priBrush : &secBrush);
+            }
+
+            // Rows 1..3: Core everyday toggle switches
+            struct SimpleToggleRow {
+                HitId          id;
                 const wchar_t* title;
-                const wchar_t* sub;
-                int         animIdx;
+                int            animIdx;
             };
-            const ToggleRow rows[4] = {
-                { HitId::RowToggleRec,       L"长按分享键录屏",     L"长按约 0.6 秒开始或停止 MP4 录屏",         0 },
-                { HitId::RowToggleAudio,     L"录屏包含系统声音",   L"通过 WASAPI 环回同步录制游戏与桌面音频",   1 },
-                { HitId::RowToggleAutoStart, L"开机自动启动",       L"Windows 登录后自动静默运行到系统托盘",     2 },
-                { HitId::RowToggleNotify,    L"完成后气泡提示",     L"截图或录屏保存后在右下角弹出简短通知",     3 },
+            const SimpleToggleRow coreRows[3] = {
+                { HitId::RowToggleRec,       L"长按分享键录屏",     0 },
+                { HitId::RowToggleAutoStart, L"开机自动启动",       2 },
+                { HitId::RowToggleNotify,    L"截图与录屏浮窗通知", 3 },
             };
 
-            Gdiplus::Pen divPen(COL_DIVIDER, S(1.0f));
-            Gdiplus::SolidBrush priBrush(COL_TEXT_PRI);
-            Gdiplus::SolidBrush secBrush(COL_TEXT_SEC);
+            for (int i = 0; i < 3; ++i) {
+                const float ry = cy + rowH * (i + 1);
+                g.DrawLine(&divPen, padX + S(16), ry, padX + cardW - S(16), ry);
 
-            for (int i = 0; i < 4; ++i) {
-                const float ry = cy + rowH * i;
-                addHit(rows[i].id, padX + S(2), ry + S(1), cardW - S(4), rowH - S(2));
-
-                if (m_hoverId == rows[i].id) {
+                addHit(coreRows[i].id, padX + S(2), ry + S(1), cardW - S(4), rowH - S(2));
+                if (m_hoverId == coreRows[i].id) {
                     Gdiplus::SolidBrush hb(COL_CARD_HOVER);
-                    FillRoundRect(g, hb, padX + S(6), ry + S(4), cardW - S(12), rowH - S(8), S(11));
+                    FillRoundRect(g, hb, padX + S(6), ry + S(4), cardW - S(12), rowH - S(8), S(10));
                 }
 
-                if (i > 0) {
-                    g.DrawLine(&divPen, padX + S(16), ry, padX + cardW - S(16), ry);
-                }
+                g.DrawString(coreRows[i].title, -1, &fRowTitle,
+                             Gdiplus::RectF(padX + S(16), ry, cardW - S(86), rowH), &sfLeft, &priBrush);
 
-                g.DrawString(rows[i].title, -1, &fRowTitle,
-                             Gdiplus::RectF(padX + S(16), ry + S(8), cardW - S(96), S(20)), &sfLeft, &priBrush);
-                g.DrawString(rows[i].sub, -1, &fSub,
-                             Gdiplus::RectF(padX + S(16), ry + S(28), cardW - S(96), S(18)), &sfLeft, &secBrush);
-
-                const float swW = S(44);
-                const float swH = S(24);
+                const float swW = S(42);
+                const float swH = S(23);
                 DrawToggleSwitch(g, padX + cardW - S(16) - swW, ry + (rowH - swH) * 0.5f,
-                                 swW, swH, m_toggleAnim[rows[i].animIdx]);
+                                 swW, swH, m_toggleAnim[coreRows[i].animIdx]);
             }
 
             DrawRoundRect(g, borderPen, padX, cy, cardW, ch, cr);
         }
 
         // ====================================================================
-        // 5. Modern Segmented Controls Card (y = 530, h = 96)
+        // 4. Collapsible "高级设置" Card (y = 348, collapsed h = 46, expanded h = 230)
         // ====================================================================
+        const float advY = S(348);
+        const float advHeaderH = S(46);
+        const float advBodyH   = m_advancedOpen ? S(184) : 0.0f;
+        const float advTotalH  = advHeaderH + advBodyH;
         {
-            const float cy = S(530);
-            const float ch = S(96);
             const float cr = S(16);
-
             Gdiplus::SolidBrush cardBrush(COL_CARD);
-            FillRoundRect(g, cardBrush, padX, cy, cardW, ch, cr);
-            Gdiplus::Pen borderPen(COL_BORDER, S(1.0f));
-            DrawRoundRect(g, borderPen, padX, cy, cardW, ch, cr);
+            FillRoundRect(g, cardBrush, padX, advY, cardW, advTotalH, cr);
 
-            Gdiplus::SolidBrush priBrush(COL_TEXT_PRI);
-            Gdiplus::SolidBrush trackBrush(COL_INPUT_BG);
-            Gdiplus::Pen divPen(COL_DIVIDER, S(1.0f));
-            g.DrawLine(&divPen, padX + S(16), cy + ch * 0.5f, padX + cardW - S(16), cy + ch * 0.5f);
+            // Header toggle row
+            addHit(HitId::RowToggleAdvanced, padX + S(2), advY + S(1), cardW - S(4), advHeaderH - S(2));
+            if (m_hoverId == HitId::RowToggleAdvanced) {
+                Gdiplus::SolidBrush hb(COL_CARD_HOVER);
+                FillRoundRect(g, hb, padX + S(6), advY + S(4), cardW - S(12), advHeaderH - S(8), S(10));
+            }
 
-            // Row 1: FPS selector
-            g.DrawString(L"录屏帧率", -1, &fRowTitle,
-                         Gdiplus::RectF(padX + S(16), cy + S(10), S(120), S(28)), &sfLeft, &priBrush);
+            g.DrawString(L"高级设置", -1, &fRowTitle,
+                         Gdiplus::RectF(padX + S(16), advY, S(100), advHeaderH), &sfLeft, &priBrush);
 
-            auto drawSegment = [&](HitId id, float sx, float sy, float sw, float sh,
-                                   const wchar_t* text, bool active) {
-                addHit(id, sx, sy, sw, sh);
-                if (active) {
-                    Gdiplus::SolidBrush ab(COL_GREEN_DARK);
-                    FillRoundRect(g, ab, sx, sy, sw, sh, S(8));
-                } else if (m_hoverId == id) {
+            if (!m_advancedOpen) {
+                std::wstring summary = std::to_wstring(m_cfg.recordFps) + L" FPS · "
+                                     + (m_cfg.recordSystemAudio ? L"系统声音开" : L"静音录屏");
+                g.DrawString(summary.c_str(), -1, &fSub,
+                             Gdiplus::RectF(padX + S(110), advY, cardW - S(148), advHeaderH),
+                             &sfRight, &mutedBrush);
+            }
+            DrawChevron(g, padX + cardW - S(22), advY + advHeaderH * 0.5f, S(11),
+                        m_advancedOpen, (m_hoverId == HitId::RowToggleAdvanced) ? COL_TEXT_PRI : COL_TEXT_SEC);
+
+            if (m_advancedOpen) {
+                float ry = advY + advHeaderH;
+                g.DrawLine(&divPen, padX + S(16), ry, padX + cardW - S(16), ry);
+
+                // Sub-row 1: System audio toggle (h = 48)
+                const float subH = S(48);
+                addHit(HitId::RowToggleAudio, padX + S(2), ry + S(1), cardW - S(4), subH - S(2));
+                if (m_hoverId == HitId::RowToggleAudio) {
                     Gdiplus::SolidBrush hb(COL_CARD_HOVER);
-                    FillRoundRect(g, hb, sx, sy, sw, sh, S(8));
+                    FillRoundRect(g, hb, padX + S(6), ry + S(4), cardW - S(12), subH - S(8), S(10));
                 }
-                Gdiplus::SolidBrush tb(active ? COL_TEXT_PRI : COL_TEXT_SEC);
-                g.DrawString(text, -1, active ? &fBtnNorm : &fSub,
-                             Gdiplus::RectF(sx, sy, sw, sh), &sfCenter, &tb);
-            };
+                g.DrawString(L"录屏包含系统声音", -1, &fRowTitle,
+                             Gdiplus::RectF(padX + S(16), ry, cardW - S(86), subH), &sfLeft, &priBrush);
+                const float swW = S(42);
+                const float swH = S(23);
+                DrawToggleSwitch(g, padX + cardW - S(16) - swW, ry + (subH - swH) * 0.5f,
+                                 swW, swH, m_toggleAnim[1]);
 
-            {
-                const float tw = S(156);
-                const float th = S(30);
-                const float tx = padX + cardW - S(16) - tw;
-                const float ty = cy + (ch * 0.5f - th) * 0.5f;
-                FillRoundRect(g, trackBrush, tx, ty, tw, th, S(10));
-                const float p = S(3);
-                const float sw = (tw - p * 2.0f) * 0.5f;
-                drawSegment(HitId::SegFps30, tx + p,      ty + p, sw, th - p * 2.0f, L"30 FPS", m_cfg.recordFps == 30);
-                drawSegment(HitId::SegFps60, tx + p + sw, ty + p, sw, th - p * 2.0f, L"60 FPS", m_cfg.recordFps == 60);
+                // Helper for segmented pills
+                Gdiplus::SolidBrush trackBrush(COL_INPUT_BG);
+                auto drawSegment = [&](HitId id, float sx, float sy, float sw, float sh,
+                                       const wchar_t* text, bool active) {
+                    addHit(id, sx, sy, sw, sh);
+                    if (active) {
+                        Gdiplus::SolidBrush ab(COL_GREEN_DARK);
+                        FillRoundRect(g, ab, sx, sy, sw, sh, S(7));
+                    } else if (m_hoverId == id) {
+                        Gdiplus::SolidBrush hb(COL_CARD_HOVER);
+                        FillRoundRect(g, hb, sx, sy, sw, sh, S(7));
+                    }
+                    Gdiplus::SolidBrush tb(active ? COL_TEXT_PRI : COL_TEXT_SEC);
+                    g.DrawString(text, -1, active ? &fBtnNorm : &fSub,
+                                 Gdiplus::RectF(sx, sy, sw, sh), &sfCenter, &tb);
+                };
+
+                // Sub-row 2: FPS selector (h = 48)
+                ry += subH;
+                g.DrawLine(&divPen, padX + S(16), ry, padX + cardW - S(16), ry);
+                g.DrawString(L"录屏帧率", -1, &fRowTitle,
+                             Gdiplus::RectF(padX + S(16), ry, S(100), subH), &sfLeft, &priBrush);
+                {
+                    const float tw = S(144);
+                    const float th = S(28);
+                    const float tx = padX + cardW - S(16) - tw;
+                    const float ty = ry + (subH - th) * 0.5f;
+                    FillRoundRect(g, trackBrush, tx, ty, tw, th, S(9));
+                    const float p  = S(3);
+                    const float sw = (tw - p * 2.0f) * 0.5f;
+                    drawSegment(HitId::SegFps30, tx + p,      ty + p, sw, th - p * 2.0f, L"30 FPS", m_cfg.recordFps == 30);
+                    drawSegment(HitId::SegFps60, tx + p + sw, ty + p, sw, th - p * 2.0f, L"60 FPS", m_cfg.recordFps == 60);
+                }
+
+                // Sub-row 3: Fallback trigger key (h = 48)
+                ry += subH;
+                g.DrawLine(&divPen, padX + S(16), ry, padX + cardW - S(16), ry);
+                g.DrawString(L"替代触发键", -1, &fRowTitle,
+                             Gdiplus::RectF(padX + S(16), ry, S(100), subH), &sfLeft, &priBrush);
+                {
+                    const float tw = S(210);
+                    const float th = S(28);
+                    const float tx = padX + cardW - S(16) - tw;
+                    const float ty = ry + (subH - th) * 0.5f;
+                    FillRoundRect(g, trackBrush, tx, ty, tw, th, S(9));
+                    const float p  = S(3);
+                    const float sw = (tw - p * 2.0f) / 3.0f;
+                    drawSegment(HitId::SegFbNone,     tx + p,          ty + p, sw, th - p * 2.0f, L"关闭",   m_cfg.fallbackMode == FALLBACK_NONE);
+                    drawSegment(HitId::SegFbViewMenu, tx + p + sw,     ty + p, sw, th - p * 2.0f, L"双键",   m_cfg.fallbackMode == FALLBACK_VIEW_MENU);
+                    drawSegment(HitId::SegFbGuide,    tx + p + sw * 2, ty + p, sw, th - p * 2.0f, L"西瓜键", m_cfg.fallbackMode == FALLBACK_GUIDE);
+                }
+
+                // Sub-row 4: Quiet technical info footer (h = 40)
+                ry += subH;
+                g.DrawLine(&divPen, padX + S(16), ry, padX + cardW - S(16), ry);
+                std::wstring techInfo = L"监听引擎：";
+                if (m_status.gameInputActive) techInfo += L"GameInput";
+                else if (m_status.rawInputActive) techInfo += L"蓝牙 HID";
+                else techInfo += L"未就绪";
+                techInfo += m_status.watchdogActive ? L"  ·  崩溃守护：运行中" : L"  ·  独立模式";
+                g.DrawString(techInfo.c_str(), -1, &fSub,
+                             Gdiplus::RectF(padX + S(16), ry, cardW - S(32), S(40)), &sfLeft, &mutedBrush);
             }
 
-            // Row 2: Fallback trigger selector (XInput backup if GameInput stripped)
-            g.DrawString(L"替代触发键 (兜底)", -1, &fRowTitle,
-                         Gdiplus::RectF(padX + S(16), cy + ch * 0.5f + S(10), S(140), S(28)), &sfLeft, &priBrush);
-            {
-                const float tw = S(264);
-                const float th = S(30);
-                const float tx = padX + cardW - S(16) - tw;
-                const float ty = cy + ch * 0.5f + (ch * 0.5f - th) * 0.5f;
-                FillRoundRect(g, trackBrush, tx, ty, tw, th, S(10));
-                const float p = S(3);
-                const float sw = (tw - p * 2.0f) / 3.0f;
-                drawSegment(HitId::SegFbNone,     tx + p,          ty + p, sw, th - p * 2.0f, L"仅分享键",  m_cfg.fallbackMode == FALLBACK_NONE);
-                drawSegment(HitId::SegFbViewMenu, tx + p + sw,     ty + p, sw, th - p * 2.0f, L"View+Menu", m_cfg.fallbackMode == FALLBACK_VIEW_MENU);
-                drawSegment(HitId::SegFbGuide,    tx + p + sw * 2, ty + p, sw, th - p * 2.0f, L"西瓜键",    m_cfg.fallbackMode == FALLBACK_GUIDE);
-            }
+            DrawRoundRect(g, borderPen, padX, advY, cardW, advTotalH, cr);
         }
 
         // ====================================================================
-        // 6. Bottom Action Bar (y = 640, h = 40)
+        // 5. Clean Bottom Action Bar (y = advY + advTotalH + 14, h = 38)
         // ====================================================================
         {
-            const float by = S(640);
-            const float bh = S(40);
+            const float by = advY + advTotalH + S(14);
+            const float bh = S(38);
             const float br = S(11);
 
             auto drawActionBtn = [&](HitId id, float bx, float bw, const wchar_t* label,
@@ -1110,17 +1154,17 @@ void SettingsWindow::OnPaint() {
                              Gdiplus::RectF(bx, by, bw, bh), &sfCenter, &t);
             };
 
-            const float wShot = S(96);
-            const float wRec  = S(96);
-            const float wExit = S(64);
-            const float wHide = S(136);
+            const float wShot = S(66);
+            const float wRec  = S(66);
+            const float wExit = S(54);
+            const float wHide = S(118);
             const float gap   = S(8);
 
-            drawActionBtn(HitId::BtnTestShot, padX, wShot, L"立即截图",
+            drawActionBtn(HitId::BtnTestShot, padX, wShot, L"截图",
                           COL_BTN_TONAL, COL_BTN_HOVER, COL_TEXT_PRI, false);
 
             drawActionBtn(HitId::BtnTestRec, padX + wShot + gap, wRec,
-                          m_recording ? L"停止录屏" : L"开始录屏",
+                          m_recording ? L"停止" : L"录屏",
                           m_recording ? COL_RED : COL_BTN_TONAL,
                           m_recording ? COL_RED_HOVER : COL_BTN_HOVER,
                           COL_TEXT_PRI, m_recording);
@@ -1132,7 +1176,7 @@ void SettingsWindow::OnPaint() {
                           Gdiplus::Color(0, 0, 0, 0), COL_RED_BG,
                           (m_hoverId == HitId::BtnExit) ? COL_RED : COL_TEXT_SEC, false);
 
-            drawActionBtn(HitId::BtnHideTray, hideX, wHide, L"最小化到托盘",
+            drawActionBtn(HitId::BtnHideTray, hideX, wHide, L"隐藏到托盘",
                           COL_GREEN_DARK, COL_GREEN_HOVER,
                           Gdiplus::Color(255, 255, 255, 255), true);
         }

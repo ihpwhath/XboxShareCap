@@ -49,6 +49,7 @@ enum AppTimers : UINT_PTR {
     TIMER_OVERLAY_SHOT       = 1008,
     TIMER_OVERLAY_CLOCK      = 1009,
     TIMER_OVERLAY_ANIM       = 1010,
+    TIMER_TOAST_ANIM         = 1011,
 };
 
 enum OverlayNavKey : int {

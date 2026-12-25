@@ -47,6 +47,7 @@ private:
         RowToggleAudio,
         RowToggleAutoStart,
         RowToggleNotify,
+        RowToggleAdvanced,
         SegFps30,
         SegFps60,
         SegFbNone,
@@ -68,6 +69,8 @@ private:
 
     void ApplyDwmStyle();
     void UpdateDpi(UINT newDpi);
+    float CurrentLogicalH() const;
+    void ResizeToFit();
     float S(float logicalPx) const { return logicalPx * (static_cast<float>(m_dpi) / 96.0f); }
     int   Si(float logicalPx) const { return static_cast<int>(S(logicalPx) + 0.5f); }
 
@@ -86,9 +89,10 @@ private:
     UINT             m_dpi      = 96;
     AppConfig        m_cfg{};
     ControllerStatus m_status{};
-    bool             m_recording = false;
-    uint64_t         m_recSecs   = 0;
-    std::wstring     m_lastEvent = L"短按分享键截图 · 长按录屏 · 按 Xbox 键打开快捷浮层";
+    bool             m_recording    = false;
+    bool             m_advancedOpen = false;
+    uint64_t         m_recSecs      = 0;
+    std::wstring     m_lastEvent;
     UiCallbacks      m_cb{};
 
     // Smooth toggle switch animations [0..1]
@@ -98,7 +102,7 @@ private:
 
     // Interactive hit-test state
     std::vector<HitRect> m_hits;
-    HitId m_hoverId     = HitId::None;
-    HitId m_downId      = HitId::None;
+    HitId m_hoverId       = HitId::None;
+    HitId m_downId        = HitId::None;
     bool  m_trackingMouse = false;
 };

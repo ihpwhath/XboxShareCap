@@ -3,7 +3,9 @@
 #include "common.h"
 
 #include <atomic>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 class CaptureEngine {
 public:
@@ -21,6 +23,9 @@ public:
     bool IsRecording() const { return m_recording.load(); }
     uint64_t GetRecordingElapsedSeconds() const;
 
+    // Retrieves and clears the captured 16:9 BGRA thumbnail from the most recently finished recording
+    bool TakeLastRecThumbnail(int& outW, int& outH, std::vector<uint8_t>& outBgra, uint64_t& outDurSecs);
+
 private:
     void RecorderThreadProc(HWND notifyHwnd, std::wstring outPath, HMONITOR targetMon, int fps, bool recordAudio);
 
@@ -29,4 +34,10 @@ private:
     std::atomic<bool>     m_stopReq{false};
     std::atomic<uint64_t> m_recStartTick{0};
     std::thread           m_recThread;
+
+    std::mutex            m_thumbMutex;
+    int                   m_thumbW = 0;
+    int                   m_thumbH = 0;
+    uint64_t              m_lastRecDurSecs = 0;
+    std::vector<uint8_t>  m_thumbBgra;
 };
