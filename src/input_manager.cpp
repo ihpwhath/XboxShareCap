@@ -15,13 +15,19 @@ constexpr USHORT USAGE_CONSUMER_CTL  = 0x01;
 constexpr USHORT USAGE_CONSUMER_REC  = 0x00B2; // Xbox Series Share button over BT HID
 constexpr USHORT USAGE_CONSUMER_HOME = 0x0223; // Xbox Guide (Home) button over BT HID (AC Home)
 
+constexpr WORD XINPUT_BTN_DPAD_UP    = 0x0001;
+constexpr WORD XINPUT_BTN_DPAD_DOWN  = 0x0002;
 constexpr WORD XINPUT_BTN_DPAD_LEFT  = 0x0004;
 constexpr WORD XINPUT_BTN_DPAD_RIGHT = 0x0008;
 constexpr WORD XINPUT_BTN_START      = 0x0010; // Menu
 constexpr WORD XINPUT_BTN_BACK       = 0x0020; // View
+constexpr WORD XINPUT_BTN_LB         = 0x0100;
+constexpr WORD XINPUT_BTN_RB         = 0x0200;
 constexpr WORD XINPUT_BTN_GUIDE      = 0x0400; // Guide (via ordinal 100)
 constexpr WORD XINPUT_BTN_A          = 0x1000;
 constexpr WORD XINPUT_BTN_B          = 0x2000;
+constexpr WORD XINPUT_BTN_X          = 0x4000;
+constexpr WORD XINPUT_BTN_Y          = 0x8000;
 
 bool IsKnownXboxBluetoothPid(DWORD pid) {
     // 0x0B13 = Xbox Series X|S (BLE), 0x02FD / 0x02E0 = Xbox One S BT,
@@ -483,18 +489,30 @@ void InputManager::PollXInputFallback(int fallbackMode, bool pollGuideBackup) {
 }
 
 void InputManager::ResetOverlayNavState() {
-    // Capture current button state as "already held" so opening the overlay never triggers stale edges
-    m_navPrevLeft = m_navPrevRight = m_navPrevA = m_navPrevB = false;
+    // Capture current button state as "already held" so opening overlay/browser never fires stale edges
+    m_navPrevA = m_navPrevB = m_navPrevX = m_navPrevY = m_navPrevLB = m_navPrevRB = false;
+    m_navHeldDir   = OVNAV_NONE;
+    m_navDirNextMs = GetTickCount64() + 340;
     auto fn = m_xinputGetState;
     if (!fn) return;
     for (DWORD i = 0; i < 4; ++i) {
         XInputStateEx st{};
         if (fn(i, &st) == ERROR_SUCCESS) {
             WORD b = st.Gamepad.wButtons;
-            if ((b & XINPUT_BTN_DPAD_LEFT)  || st.Gamepad.sThumbLX < -18000) m_navPrevLeft  = true;
-            if ((b & XINPUT_BTN_DPAD_RIGHT) || st.Gamepad.sThumbLX >  18000) m_navPrevRight = true;
-            if (b & XINPUT_BTN_A) m_navPrevA = true;
-            if (b & XINPUT_BTN_B) m_navPrevB = true;
+            if (b & XINPUT_BTN_A)  m_navPrevA  = true;
+            if (b & XINPUT_BTN_B)  m_navPrevB  = true;
+            if (b & XINPUT_BTN_X)  m_navPrevX  = true;
+            if (b & XINPUT_BTN_Y)  m_navPrevY  = true;
+            if (b & XINPUT_BTN_LB) m_navPrevLB = true;
+            if (b & XINPUT_BTN_RB) m_navPrevRB = true;
+            if (b & XINPUT_BTN_DPAD_UP)    m_navHeldDir = OVNAV_UP;
+            else if (b & XINPUT_BTN_DPAD_DOWN)  m_navHeldDir = OVNAV_DOWN;
+            else if (b & XINPUT_BTN_DPAD_LEFT)  m_navHeldDir = OVNAV_LEFT;
+            else if (b & XINPUT_BTN_DPAD_RIGHT) m_navHeldDir = OVNAV_RIGHT;
+            else if (st.Gamepad.sThumbLY >  18000) m_navHeldDir = OVNAV_UP;
+            else if (st.Gamepad.sThumbLY < -18000) m_navHeldDir = OVNAV_DOWN;
+            else if (st.Gamepad.sThumbLX < -18000) m_navHeldDir = OVNAV_LEFT;
+            else if (st.Gamepad.sThumbLX >  18000) m_navHeldDir = OVNAV_RIGHT;
         }
     }
 }
@@ -503,28 +521,68 @@ OverlayNavKey InputManager::PollOverlayNav() {
     auto fn = m_xinputGetState;
     if (!fn) return OVNAV_NONE;
 
-    bool left = false, right = false, btnA = false, btnB = false;
+    bool btnA = false, btnB = false, btnX = false, btnY = false, btnLB = false, btnRB = false;
+    OverlayNavKey curDir = OVNAV_NONE;
+
     for (DWORD i = 0; i < 4; ++i) {
         XInputStateEx st{};
         if (fn(i, &st) == ERROR_SUCCESS) {
             WORD b = st.Gamepad.wButtons;
-            if ((b & XINPUT_BTN_DPAD_LEFT)  || st.Gamepad.sThumbLX < -18000) left  = true;
-            if ((b & XINPUT_BTN_DPAD_RIGHT) || st.Gamepad.sThumbLX >  18000) right = true;
-            if (b & XINPUT_BTN_A) btnA = true;
-            if (b & XINPUT_BTN_B) btnB = true;
+            if (b & XINPUT_BTN_A)  btnA  = true;
+            if (b & XINPUT_BTN_B)  btnB  = true;
+            if (b & XINPUT_BTN_X)  btnX  = true;
+            if (b & XINPUT_BTN_Y)  btnY  = true;
+            if (b & XINPUT_BTN_LB) btnLB = true;
+            if (b & XINPUT_BTN_RB) btnRB = true;
+
+            if (curDir == OVNAV_NONE) {
+                if (b & XINPUT_BTN_DPAD_UP)         curDir = OVNAV_UP;
+                else if (b & XINPUT_BTN_DPAD_DOWN)  curDir = OVNAV_DOWN;
+                else if (b & XINPUT_BTN_DPAD_LEFT)  curDir = OVNAV_LEFT;
+                else if (b & XINPUT_BTN_DPAD_RIGHT) curDir = OVNAV_RIGHT;
+                else {
+                    int lx = static_cast<int>(st.Gamepad.sThumbLX);
+                    int ly = static_cast<int>(st.Gamepad.sThumbLY);
+                    int ax = lx < 0 ? -lx : lx;
+                    int ay = ly < 0 ? -ly : ly;
+                    // Dominant-axis stick deadzone (18000) prevents diagonal jitter
+                    if (ax > 18000 || ay > 18000) {
+                        if (ay >= ax) curDir = (ly > 0) ? OVNAV_UP : OVNAV_DOWN;
+                        else          curDir = (lx < 0) ? OVNAV_LEFT : OVNAV_RIGHT;
+                    }
+                }
+            }
         }
     }
 
     OverlayNavKey result = OVNAV_NONE;
-    if (btnB && !m_navPrevB)           result = OVNAV_B;
-    else if (btnA && !m_navPrevA)      result = OVNAV_A;
-    else if (left && !m_navPrevLeft)   result = OVNAV_LEFT;
-    else if (right && !m_navPrevRight) result = OVNAV_RIGHT;
+    if      (btnB  && !m_navPrevB)  result = OVNAV_B;
+    else if (btnA  && !m_navPrevA)  result = OVNAV_A;
+    else if (btnX  && !m_navPrevX)  result = OVNAV_X;
+    else if (btnY  && !m_navPrevY)  result = OVNAV_Y;
+    else if (btnLB && !m_navPrevLB) result = OVNAV_LB;
+    else if (btnRB && !m_navPrevRB) result = OVNAV_RB;
 
-    m_navPrevLeft  = left;
-    m_navPrevRight = right;
-    m_navPrevA     = btnA;
-    m_navPrevB     = btnB;
+    m_navPrevA  = btnA;
+    m_navPrevB  = btnB;
+    m_navPrevX  = btnX;
+    m_navPrevY  = btnY;
+    m_navPrevLB = btnLB;
+    m_navPrevRB = btnRB;
+
+    const ULONGLONG now = GetTickCount64();
+    if (curDir == OVNAV_NONE) {
+        m_navHeldDir   = OVNAV_NONE;
+        m_navDirNextMs = 0;
+    } else if (curDir != m_navHeldDir) {
+        m_navHeldDir   = curDir;
+        m_navDirNextMs = now + 340; // Initial repeat delay
+        if (result == OVNAV_NONE) result = curDir;
+    } else if (now >= m_navDirNextMs) {
+        m_navDirNextMs = now + 95;  // Smooth repeat speed for long game/file lists
+        if (result == OVNAV_NONE) result = curDir;
+    }
+
     return result;
 }
 

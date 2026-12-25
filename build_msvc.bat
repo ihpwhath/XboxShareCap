@@ -6,7 +6,7 @@ if errorlevel 1 exit /b 1
 cl /nologo /std:c++20 /O2 /MT /EHsc /utf-8 /W3 ^
    /DUNICODE /D_UNICODE /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 ^
    src\main.cpp src\config.cpp src\input_manager.cpp src\capture.cpp ^
-   src\tray.cpp src\ui_window.cpp src\overlay.cpp src\toast.cpp src\watchdog.cpp res\app.res ^
+   src\tray.cpp src\ui_window.cpp src\overlay.cpp src\file_browser.cpp src\toast.cpp src\watchdog.cpp res\app.res ^
    /Fe:XboxShareCap.exe ^
    /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF ^
    user32.lib gdi32.lib gdiplus.lib dwmapi.lib shell32.lib ole32.lib oleaut32.lib ^

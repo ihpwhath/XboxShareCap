@@ -9,7 +9,7 @@ namespace {
 
 constexpr wchar_t OVERLAY_WND_CLASS[] = L"XboxShareCap_GameBarOverlayWnd";
 constexpr float   OV_PAD              = 18.0f; // Drop-shadow padding around panel
-constexpr float   OV_PANEL_W          = 650.0f;
+constexpr float   OV_PANEL_W          = 736.0f;
 constexpr float   OV_PANEL_H          = 156.0f;
 constexpr float   OV_LOGICAL_W        = OV_PANEL_W + OV_PAD * 2.0f;
 constexpr float   OV_LOGICAL_H        = OV_PANEL_H + OV_PAD * 2.0f;
@@ -135,6 +135,20 @@ void DrawTileFolderIcon(Gdiplus::Graphics& g, float cx, float cy, float s, const
     p.AddLine(x + w * 0.36f, y + h * 0.04f, x, y + h * 0.04f);
     p.CloseFigure();
     g.DrawPath(&pen, &p);
+}
+
+// 4-tile grid / drive browser icon for Gamepad File Manager
+void DrawTileBrowserIcon(Gdiplus::Graphics& g, float cx, float cy, float s, const Gdiplus::Color& col) {
+    Gdiplus::Pen pen(col, std::max(1.5f, s * 0.085f));
+    const float box = s * 0.34f;
+    const float gap = s * 0.14f;
+    const float ox  = cx - box - gap * 0.5f;
+    const float oy  = cy - box - gap * 0.5f;
+    const float r   = s * 0.08f;
+    OvDrawRoundRect(g, pen, ox,           oy,           box, box, r);
+    OvDrawRoundRect(g, pen, ox + box + gap, oy,         box, box, r);
+    OvDrawRoundRect(g, pen, ox,           oy + box + gap, box, box, r);
+    OvDrawRoundRect(g, pen, ox + box + gap, oy + box + gap, box, box, r);
 }
 
 // Application window frame with an X inside: clearly conveys "close/kill current game"
@@ -381,6 +395,10 @@ void OverlayWindow::ExecuteMainAction(int idx) {
         case ACT_RECORD:
             Hide();
             if (m_cb.onToggleRecording) m_cb.onToggleRecording();
+            break;
+        case ACT_FILE_BROWSER:
+            Hide();
+            if (m_cb.onOpenFileBrowser) m_cb.onOpenFileBrowser();
             break;
         case ACT_FOLDER:
             Hide();
@@ -810,7 +828,7 @@ void OverlayWindow::RenderLayered() {
                          &sfCenter, &priBrush);
         } else {
             // ================================================================
-            // 5 Modern Action Tiles: Screenshot | Record | Folder | Kill Game | Exit
+            // 6 Modern Action Tiles: Screenshot | Record | File Manager | Folder | Kill Game | Exit
             // ================================================================
             const float tileGap = S(10);
             const float tileW   = (innerW - tileGap * static_cast<float>(ACT_COUNT - 1)) / static_cast<float>(ACT_COUNT);
@@ -819,7 +837,8 @@ void OverlayWindow::RenderLayered() {
             const wchar_t* labels[ACT_COUNT] = {
                 L"截图",
                 m_recording ? L"停止录屏" : L"开始录屏",
-                L"截图文件夹",
+                L"文件管理",
+                L"截图目录",
                 L"结束游戏",
                 L"退出程序"
             };
@@ -869,11 +888,12 @@ void OverlayWindow::RenderLayered() {
                 const float icy = bodyY + S(28);
                 const float ics = S(24);
                 switch (i) {
-                    case ACT_SCREENSHOT: DrawTileCameraIcon(g, icx, icy, ics, iconCol); break;
-                    case ACT_RECORD:     DrawTileRecordIcon(g, icx, icy, ics, m_recording, iconCol); break;
-                    case ACT_FOLDER:     DrawTileFolderIcon(g, icx, icy, ics, iconCol); break;
-                    case ACT_KILL_GAME:  DrawTileKillIcon  (g, icx, icy, ics, iconCol); break;
-                    case ACT_EXIT:       DrawTileExitIcon  (g, icx, icy, ics, iconCol); break;
+                    case ACT_SCREENSHOT:   DrawTileCameraIcon (g, icx, icy, ics, iconCol); break;
+                    case ACT_RECORD:       DrawTileRecordIcon (g, icx, icy, ics, m_recording, iconCol); break;
+                    case ACT_FILE_BROWSER: DrawTileBrowserIcon(g, icx, icy, ics, iconCol); break;
+                    case ACT_FOLDER:       DrawTileFolderIcon (g, icx, icy, ics, iconCol); break;
+                    case ACT_KILL_GAME:    DrawTileKillIcon   (g, icx, icy, ics, iconCol); break;
+                    case ACT_EXIT:         DrawTileExitIcon   (g, icx, icy, ics, iconCol); break;
                 }
 
                 // Label

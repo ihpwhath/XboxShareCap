@@ -50,14 +50,21 @@ enum AppTimers : UINT_PTR {
     TIMER_OVERLAY_CLOCK      = 1009,
     TIMER_OVERLAY_ANIM       = 1010,
     TIMER_TOAST_ANIM         = 1011,
+    TIMER_BROWSER_ANIM       = 1012,
 };
 
 enum OverlayNavKey : int {
     OVNAV_NONE  = 0,
     OVNAV_LEFT  = 1,
     OVNAV_RIGHT = 2,
-    OVNAV_A     = 3,
-    OVNAV_B     = 4,
+    OVNAV_UP    = 3,
+    OVNAV_DOWN  = 4,
+    OVNAV_A     = 5,
+    OVNAV_B     = 6,
+    OVNAV_X     = 7,
+    OVNAV_Y     = 8,
+    OVNAV_LB    = 9,
+    OVNAV_RB    = 10,
 };
 
 enum InputSource : int {

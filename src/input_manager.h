@@ -101,9 +101,13 @@ private:
     bool             m_xinputFallbackDown = false;
     bool             m_xinputGuideDown    = false;
 
-    // Edge-detection state for overlay navigation
-    bool             m_navPrevLeft        = false;
-    bool             m_navPrevRight       = false;
+    // Edge-detection & directional repeat state for overlay / file browser navigation
     bool             m_navPrevA           = false;
     bool             m_navPrevB           = false;
+    bool             m_navPrevX           = false;
+    bool             m_navPrevY           = false;
+    bool             m_navPrevLB          = false;
+    bool             m_navPrevRB          = false;
+    OverlayNavKey    m_navHeldDir         = OVNAV_NONE;
+    ULONGLONG        m_navDirNextMs       = 0;
 };

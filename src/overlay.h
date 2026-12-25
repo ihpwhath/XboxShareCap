@@ -16,6 +16,7 @@ struct ForegroundTargetInfo {
 struct OverlayCallbacks {
     std::function<void()>                              onScreenshot;
     std::function<void()>                              onToggleRecording;
+    std::function<void()>                              onOpenFileBrowser;
     std::function<void()>                              onOpenFolder;
     std::function<void(DWORD, const std::wstring&)>    onKillGame;
     std::function<void()>                              onExitApp;
@@ -49,12 +50,13 @@ public:
 
 private:
     enum ActionIndex : int {
-        ACT_SCREENSHOT = 0,
-        ACT_RECORD     = 1,
-        ACT_FOLDER     = 2,
-        ACT_KILL_GAME  = 3,
-        ACT_EXIT       = 4,
-        ACT_COUNT      = 5,
+        ACT_SCREENSHOT   = 0,
+        ACT_RECORD       = 1,
+        ACT_FILE_BROWSER = 2,
+        ACT_FOLDER       = 3,
+        ACT_KILL_GAME    = 4,
+        ACT_EXIT         = 5,
+        ACT_COUNT        = 6,
     };
 
     enum class Mode : int {
