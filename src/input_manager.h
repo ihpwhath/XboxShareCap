@@ -1,0 +1,109 @@
+#pragma once
+
+#include "common.h"
+#include "gameinput_min.h"
+
+#include <unordered_map>
+#include <vector>
+
+class InputManager {
+public:
+    InputManager() = default;
+    ~InputManager();
+
+    bool Initialize(HWND hwnd);
+    void Shutdown();
+
+    // Full teardown + re-register after sleep/hibernate resume or device reset
+    void Reinitialize();
+
+    // Handle WM_INPUT and WM_INPUT_DEVICE_CHANGE on the main window
+    void HandleRawInput(HRAWINPUT hRawInput);
+    void HandleDeviceChange(WPARAM wParam, HANDLE hDevice);
+
+    // Optional XInput fallback polling (called only when fallbackMode != FALLBACK_NONE or Guide backup needed)
+    void PollXInputFallback(int fallbackMode, bool pollGuideBackup);
+
+    // Poll controller D-Pad / Left Stick / A / B while Game Bar overlay is open
+    OverlayNavKey PollOverlayNav();
+    void ResetOverlayNavState();
+
+    // Query live controller & backend status for Settings UI
+    ControllerStatus QueryStatus(bool watchdogActive) const;
+
+    bool IsGameInputActive() const { return m_gameInputActive; }
+    bool IsRawInputActive()  const { return m_rawInputActive; }
+
+private:
+    struct CachedHidDev {
+        DWORD vendorId   = 0;
+        DWORD productId  = 0;
+        USHORT usagePage = 0;
+        USHORT usage     = 0;
+        bool hasShare    = false; // Usage 0x0C / 0x00B2 (Record)
+        bool hasGuide    = false; // Usage 0x0C / 0x0223 (AC Home)
+        bool shareDown   = false;
+        bool guideDown   = false;
+        std::vector<BYTE> preparsed;
+    };
+
+    bool InitGameInput();
+    void ShutdownGameInput();
+    bool InitRawInput();
+    void ShutdownRawInput();
+    void InitXInput();
+    void ShutdownXInput();
+
+    CachedHidDev* GetOrCacheHidDevice(HANDLE hDev);
+
+    static void CALLBACK OnGameInputSystemButton(
+        GameInputCallbackToken callbackToken,
+        void* context,
+        IGameInputDevice* device,
+        uint64_t timestamp,
+        GameInputSystemButtons currentButtons,
+        GameInputSystemButtons previousButtons);
+
+    HWND    m_hwnd = nullptr;
+
+    // GameInput backend
+    HMODULE                m_hGameInputDll    = nullptr;
+    IGameInput*            m_gameInput        = nullptr;
+    GameInputCallbackToken m_giToken          = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
+    bool                   m_gameInputActive  = false;
+    bool                   m_gameInputMissing = false;
+
+    // Raw Input HID backend
+    bool m_rawInputActive = false;
+    bool m_rawShareDown   = false;
+    bool m_rawGuideDown   = false;
+    std::unordered_map<HANDLE, CachedHidDev> m_hidCache;
+    std::vector<BYTE> m_rawBuf;
+
+    // XInput (dynamic, for connection detection, Guide backup, overlay navigation & optional Share fallback)
+    struct XInputGamepadEx {
+        WORD  wButtons;
+        BYTE  bLeftTrigger;
+        BYTE  bRightTrigger;
+        SHORT sThumbLX;
+        SHORT sThumbLY;
+        SHORT sThumbRX;
+        SHORT sThumbRY;
+    };
+    struct XInputStateEx {
+        DWORD           dwPacketNumber;
+        XInputGamepadEx Gamepad;
+    };
+    using XInputGetStateFn = DWORD(WINAPI*)(DWORD, XInputStateEx*);
+    HMODULE          m_hXInputDll         = nullptr;
+    XInputGetStateFn m_xinputGetState     = nullptr;
+    XInputGetStateFn m_xinputGetEx        = nullptr; // ordinal 100 (exposes Guide 0x0400)
+    bool             m_xinputFallbackDown = false;
+    bool             m_xinputGuideDown    = false;
+
+    // Edge-detection state for overlay navigation
+    bool             m_navPrevLeft        = false;
+    bool             m_navPrevRight       = false;
+    bool             m_navPrevA           = false;
+    bool             m_navPrevB           = false;
+};

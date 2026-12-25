@@ -1,0 +1,43 @@
+CXX      := x86_64-w64-mingw32-g++
+WINDRES  := x86_64-w64-mingw32-windres
+TARGET   := XboxShareCap.exe
+
+SRCS     := src/main.cpp \
+            src/config.cpp \
+            src/input_manager.cpp \
+            src/capture.cpp \
+            src/tray.cpp \
+            src/ui_window.cpp \
+            src/overlay.cpp \
+            src/watchdog.cpp
+
+OBJS     := $(SRCS:.cpp=.o)
+RES_OBJ  := res/app.res
+
+CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -Wno-cast-function-type \
+            -finput-charset=UTF-8 -fexec-charset=UTF-8 \
+            -DUNICODE -D_UNICODE -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 \
+            -ffunction-sections -fdata-sections
+
+LDFLAGS  := -municode -mwindows -static -static-libgcc -static-libstdc++ \
+            -Wl,--gc-sections -s
+
+LIBS     := -luser32 -lgdi32 -lgdiplus -ldwmapi -lshell32 -lole32 -loleaut32 \
+            -ladvapi32 -lhid -ld3d11 -ldxgi -lwindowscodecs -lmfplat \
+            -lmfreadwrite -lmfuuid -lwtsapi32 -lshlwapi -luuid -lwinmm
+
+all: $(TARGET)
+
+%.o: %.cpp
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(RES_OBJ): res/app.rc res/app.manifest res/app.ico
+	$(WINDRES) -I res $< -O coff -o $@
+
+$(TARGET): $(OBJS) $(RES_OBJ)
+	$(CXX) $(OBJS) $(RES_OBJ) $(LDFLAGS) $(LIBS) -o $@
+
+clean:
+	rm -f $(OBJS) $(RES_OBJ) $(TARGET)
+
+.PHONY: all clean

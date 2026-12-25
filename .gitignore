@@ -1,0 +1,6 @@
+*.o
+*.obj
+*.res
+*.pdb
+*.ilk
+XboxShareCap.ini
