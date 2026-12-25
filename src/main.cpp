@@ -7,6 +7,7 @@
 #include "pad_commander.h"
 #include "toast.h"
 #include "watchdog.h"
+#include "spring.h"
 
 #include <gdiplus.h>
 #include <shellapi.h>
@@ -24,12 +25,16 @@ namespace {
 
 constexpr UINT WM_APP_HOTKEY_DONE = WM_APP + 10;
 
-HINSTANCE          g_hInst          = nullptr;
-HWND               g_hHostWnd       = nullptr;
-HDEVNOTIFY         g_hDevNotify     = nullptr;
-UINT               g_msgTaskbar     = 0;
-UINT               g_msgShowUi      = 0;
-bool               g_watchdogActive = false;
+HINSTANCE          g_hInst               = nullptr;
+HWND               g_hHostWnd            = nullptr;
+HDEVNOTIFY         g_hDevNotify          = nullptr;
+UINT               g_msgTaskbar          = 0;
+UINT               g_msgShowUi           = 0;
+bool               g_watchdogActive      = false;
+
+// Remember the game/app window that owned foreground focus before Overlay/PadCommander opened
+HWND               g_prevGameWnd         = nullptr;
+bool               g_suppressFocusReturn = false;
 
 AppConfig          g_cfg{};
 InputManager       g_input;
@@ -54,7 +59,6 @@ ULONGLONG g_lastGuideToggleMs = 0;
 bool      g_escWasDown        = false;
 
 LONG WINAPI WorkerUnhandledExceptionFilter(EXCEPTION_POINTERS* /*ep*/) {
-    // Exit immediately with non-zero code so Watchdog relaunches cleanly without blocking on a crash dialog.
     TerminateProcess(GetCurrentProcess(), 0xE0000001u);
     return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -124,6 +128,28 @@ bool IsProtectedShellWindow(HWND hwnd) {
     return false;
 }
 
+void RememberPreviousForegroundIfExternal() {
+    if (g_overlay.IsWindowShown() || g_commander.IsWindowShown()) return;
+    HWND fg = GetForegroundWindow();
+    if (!fg || !IsWindow(fg)) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (pid != 0 && pid != GetCurrentProcessId()) {
+        g_prevGameWnd = fg;
+    }
+}
+
+void MaybeRestorePreviousForeground() {
+    if (g_overlay.IsWindowShown() || g_commander.IsWindowShown()) return;
+    HWND prev = g_prevGameWnd;
+    g_prevGameWnd = nullptr;
+    const bool suppress = g_suppressFocusReturn;
+    g_suppressFocusReturn = false;
+    if (!suppress && prev && IsWindow(prev)) {
+        RestoreForegroundWindow(prev);
+    }
+}
+
 ForegroundTargetInfo CaptureForegroundTarget() {
     ForegroundTargetInfo info{};
     HWND fg = GetForegroundWindow();
@@ -139,7 +165,6 @@ ForegroundTargetInfo CaptureForegroundTarget() {
 
     std::wstring exe = QueryProcessExeName(pid);
 
-    // Resolve real child process PID for UWP / Microsoft Store games hosted in ApplicationFrameHost.exe
     if (_wcsicmp(exe.c_str(), L"ApplicationFrameHost.exe") == 0) {
         struct UwpSearch { DWORD hostPid; DWORD realPid; } ctx{pid, 0};
         EnumChildWindows(fg, [](HWND child, LPARAM lp) -> BOOL {
@@ -173,9 +198,8 @@ ForegroundTargetInfo CaptureForegroundTarget() {
     return info;
 }
 
-// Sends Alt + vkKey (VK_F1 for NVIDIA screenshot, VK_F9 for NVIDIA recording) using
-// both virtual-key and hardware scan codes with physical dwell timing so NVIDIA App /
-// GeForce Experience reliably catches the hotkey inside fullscreen games.
+// Sends Alt + vkKey (VK_F1 for NVIDIA screenshot, VK_F9 for NVIDIA recording) with
+// hardware scan codes and physical press dwell so NVIDIA App / ShadowPlay catches it in games.
 void SendNvidiaHotkey(WORD vkKey) {
     bool expected = false;
     if (!g_hotkeyBusy.compare_exchange_strong(expected, true)) {
@@ -206,8 +230,8 @@ void SendNvidiaHotkey(WORD vkKey) {
         Sleep(22);
         SendInput(1, &altUp,   sizeof(INPUT));
 
-        // Delay screenshot toast slightly so it never appears inside the captured frame
-        Sleep(vkKey == VK_F1 ? 180 : 30);
+        // Delay screenshot toast so it never appears inside the captured frame
+        Sleep(vkKey == VK_F1 ? 220 : 30);
 
         g_hotkeyBusy.store(false);
         if (notifyWnd && IsWindow(notifyWnd)) {
@@ -222,6 +246,57 @@ void TriggerNvidiaScreenshot() {
 
 void TriggerNvidiaRecord() {
     SendNvidiaHotkey(VK_F9);
+}
+
+// Dynamically invokes powrprof.dll!SetSuspendState (zero extra static DLL imports)
+bool InvokeSetSuspendState(bool hibernate) {
+    using SetSuspendStateFn = BOOLEAN(WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
+    HMODULE hPowr = LoadLibraryW(L"powrprof.dll");
+    if (!hPowr) return false;
+    auto fn = reinterpret_cast<SetSuspendStateFn>(
+        reinterpret_cast<void*>(GetProcAddress(hPowr, "SetSuspendState")));
+    bool ok = fn ? (fn(hibernate ? TRUE : FALSE, FALSE, FALSE) != FALSE) : false;
+    FreeLibrary(hPowr);
+    return ok;
+}
+
+void TriggerSystemSleep() {
+    g_suppressFocusReturn = true;
+    g_toast.Dismiss();
+    if (!InvokeSetSuspendState(false) && g_cfg.showNotifications) {
+        g_toast.Show(ToastKind::Error, L"睡眠失败");
+    }
+}
+
+void TriggerSystemHibernate() {
+    g_suppressFocusReturn = true;
+    g_toast.Dismiss();
+    if (!InvokeSetSuspendState(true) && g_cfg.showNotifications) {
+        g_toast.Show(ToastKind::Error, L"未启用休眠功能");
+    }
+}
+
+void TriggerSystemShutdown() {
+    g_suppressFocusReturn = true;
+    g_toast.Dismiss();
+
+    HANDLE hToken = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken)) {
+        TOKEN_PRIVILEGES tp{};
+        if (LookupPrivilegeValueW(nullptr, SE_SHUTDOWN_NAME, &tp.Privileges[0].Luid)) {
+            tp.PrivilegeCount           = 1;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(hToken, FALSE, &tp, 0, nullptr, nullptr);
+        }
+        CloseHandle(hToken);
+    }
+
+    if (!ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF,
+                       SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED)) {
+        if (g_cfg.showNotifications) {
+            g_toast.Show(ToastKind::Error, L"关机失败");
+        }
+    }
 }
 
 std::wstring QueryRegistryString(HKEY root, const wchar_t* subkey, const wchar_t* valueName) {
@@ -242,7 +317,8 @@ std::wstring QueryRegistryString(HKEY root, const wchar_t* subkey, const wchar_t
 }
 
 void LaunchSteamBigPicture() {
-    // Primary: Steam protocol handler (works immediately whether Steam is running or minimized)
+    g_suppressFocusReturn = true;
+
     HINSTANCE res = ShellExecuteW(
         nullptr, L"open", L"steam://open/bigpicture", nullptr, nullptr, SW_SHOWNORMAL);
     if (reinterpret_cast<INT_PTR>(res) > 32) {
@@ -252,7 +328,6 @@ void LaunchSteamBigPicture() {
         return;
     }
 
-    // Fallback: locate steam.exe from Registry and start directly with -bigpicture
     std::wstring steamExe = QueryRegistryString(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamExe");
     if (steamExe.empty()) {
         std::wstring installDir = QueryRegistryString(
@@ -279,7 +354,6 @@ void LaunchSteamBigPicture() {
 void UpdateTimersForCurrentState() {
     if (!g_hHostWnd) return;
 
-    // Poll XInput only if user enabled a Share fallback mode OR GameInput is unavailable
     const bool needGuideBackup = (!g_input.IsGameInputActive() && g_cfg.fallbackMode != FALLBACK_GUIDE);
     if (g_cfg.fallbackMode != FALLBACK_NONE || needGuideBackup) {
         SetTimer(g_hHostWnd, TIMER_XINPUT_POLL, 35, nullptr);
@@ -287,9 +361,9 @@ void UpdateTimersForCurrentState() {
         KillTimer(g_hHostWnd, TIMER_XINPUT_POLL);
     }
 
-    // Fast gamepad navigation polling ONLY while Overlay or PadCommander is visible
+    // Fast gamepad navigation polling ONLY while Overlay or PadCommander is actively open
     if (g_overlay.IsVisible() || g_commander.IsVisible()) {
-        SetTimer(g_hHostWnd, TIMER_OVERLAY_POLL, 25, nullptr);
+        SetTimer(g_hHostWnd, TIMER_OVERLAY_POLL, 16, nullptr);
     } else {
         KillTimer(g_hHostWnd, TIMER_OVERLAY_POLL);
     }
@@ -310,6 +384,7 @@ void RefreshUiAndTray() {
 }
 
 void TerminateForegroundGame(DWORD pid, const std::wstring& displayName) {
+    g_suppressFocusReturn = true;
     if (pid == 0 || pid == GetCurrentProcessId()) return;
 
     std::wstring currentExe = QueryProcessExeName(pid);
@@ -336,8 +411,12 @@ void TerminateForegroundGame(DWORD pid, const std::wstring& displayName) {
 }
 
 void OpenFileManager() {
-    if (g_overlay.IsVisible()) {
-        g_overlay.Hide();
+    RememberPreviousForegroundIfExternal();
+    // Temporarily suppress focus restoration while handing over from Overlay -> PadCommander
+    if (g_overlay.IsWindowShown()) {
+        g_suppressFocusReturn = true;
+        g_overlay.HideImmediate();
+        g_suppressFocusReturn = false;
     }
     g_input.ResetOverlayNavState();
     g_escWasDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
@@ -351,6 +430,8 @@ void ToggleOverlay() {
     } else if (g_overlay.IsVisible()) {
         g_overlay.Hide();
     } else {
+        RememberPreviousForegroundIfExternal();
+        g_suppressFocusReturn = false;
         g_input.ResetOverlayNavState();
         g_escWasDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
         g_overlay.SetForegroundTarget(CaptureForegroundTarget());
@@ -360,9 +441,10 @@ void ToggleOverlay() {
 }
 
 void RequestCleanExit() {
+    g_suppressFocusReturn = true;
     g_toast.Dismiss();
-    g_commander.Hide();
-    g_overlay.Hide();
+    g_commander.HideImmediate();
+    g_overlay.HideImmediate();
     PostQuitMessage(0);
 }
 
@@ -449,9 +531,10 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_POWERBROADCAST:
             if (wParam == PBT_APMSUSPEND) {
+                g_suppressFocusReturn = true;
                 g_toast.Dismiss();
-                g_commander.Hide();
-                g_overlay.Hide();
+                g_commander.HideImmediate();
+                g_overlay.HideImmediate();
                 g_srcDown[0] = g_srcDown[1] = g_srcDown[2] = false;
                 g_guideSrcDown[0] = g_guideSrcDown[1] = g_guideSrcDown[2] = false;
                 g_shareHeld = false;
@@ -525,11 +608,8 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
                     if (escDown && !g_escWasDown) {
                         g_escWasDown = true;
-                        if (cmdVis) {
-                            g_commander.HandleNav(OVNAV_B);
-                        } else {
-                            g_overlay.HandleBack();
-                        }
+                        if (cmdVis) g_commander.HandleNav(OVNAV_B);
+                        else        g_overlay.HandleBack();
                         UpdateTimersForCurrentState();
                         return 0;
                     }
@@ -537,11 +617,8 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
                     OverlayNavKey nav = g_input.PollOverlayNav();
                     if (nav != OVNAV_NONE) {
-                        if (cmdVis) {
-                            g_commander.HandleNav(nav);
-                        } else {
-                            g_overlay.HandleNav(nav);
-                        }
+                        if (cmdVis) g_commander.HandleNav(nav);
+                        else        g_overlay.HandleNav(nav);
                         UpdateTimersForCurrentState();
                     }
                     return 0;
@@ -550,6 +627,11 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case TIMER_OVERLAY_SHOT:
                     KillTimer(hwnd, TIMER_OVERLAY_SHOT);
                     TriggerNvidiaScreenshot();
+                    return 0;
+
+                case TIMER_OVERLAY_REC:
+                    KillTimer(hwnd, TIMER_OVERLAY_REC);
+                    TriggerNvidiaRecord();
                     return 0;
 
                 case TIMER_RESUME_REINIT_1:
@@ -602,6 +684,18 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case IDM_TRAY_TOGGLE_REC:
                     TriggerNvidiaRecord();
                     return 0;
+                case IDM_TRAY_SLEEP:
+                    TriggerSystemSleep();
+                    return 0;
+                case IDM_TRAY_HIBERNATE:
+                    TriggerSystemHibernate();
+                    return 0;
+                case IDM_TRAY_SHUTDOWN:
+                    g_suppressFocusReturn = false;
+                    g_input.ResetOverlayNavState();
+                    g_overlay.ShowShutdownConfirm();
+                    UpdateTimersForCurrentState();
+                    return 0;
                 case IDM_TRAY_AUTOSTART:
                     g_cfg.autoStart = !g_cfg.autoStart;
                     Config::Save(g_cfg);
@@ -618,9 +712,10 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_ENDSESSION:
             if (wParam) {
+                g_suppressFocusReturn = true;
                 g_toast.Dismiss();
-                g_commander.Hide();
-                g_overlay.Hide();
+                g_commander.HideImmediate();
+                g_overlay.HideImmediate();
                 PostQuitMessage(0);
             }
             return 0;
@@ -661,7 +756,6 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     g_msgTaskbar = RegisterWindowMessageW(L"TaskbarCreated");
     g_msgShowUi  = RegisterWindowMessageW(SHOW_UI_MSG_NAME);
 
-    // Top-level invisible host window (not HWND_MESSAGE, so WM_POWERBROADCAST / WM_DEVICECHANGE / TaskbarCreated arrive)
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
     wc.lpfnWndProc   = HostWndProc;
@@ -708,19 +802,28 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     // Xbox Guide Floating Overlay
     OverlayCallbacks ovCb{};
     ovCb.onScreenshot = []() {
-        // Wait 70ms after overlay hides before firing Alt+F1
-        SetTimer(g_hHostWnd, TIMER_OVERLAY_SHOT, 70, nullptr);
+        // Overlay has already hidden and restored game focus; wait 110ms for clean frame & refocus
+        SetTimer(g_hHostWnd, TIMER_OVERLAY_SHOT, 110, nullptr);
     };
-    ovCb.onToggleRecording       = []() { TriggerNvidiaRecord(); };
+    ovCb.onToggleRecording = []() {
+        SetTimer(g_hHostWnd, TIMER_OVERLAY_REC, 110, nullptr);
+    };
     ovCb.onLaunchSteamBigPicture = []() { LaunchSteamBigPicture(); };
     ovCb.onOpenFileManager       = []() { OpenFileManager(); };
     ovCb.onKillGame              = [](DWORD pid, const std::wstring& name) { TerminateForegroundGame(pid, name); };
-    ovCb.onClosed                = []() { UpdateTimersForCurrentState(); };
+    ovCb.onSleep                 = []() { TriggerSystemSleep(); };
+    ovCb.onHibernate             = []() { TriggerSystemHibernate(); };
+    ovCb.onShutdown              = []() { TriggerSystemShutdown(); };
+    ovCb.onClosed                = []() {
+        MaybeRestorePreviousForeground();
+        UpdateTimersForCurrentState();
+    };
     g_overlay.Create(g_hInst, std::move(ovCb));
 
     // Integrated PadCommander Dual-Pane Gamepad File Manager (MIT)
     PadCommanderCallbacks cmdCb{};
     cmdCb.onLaunched = [](const std::wstring& name, const std::wstring& /*path*/, bool /*isExe*/, bool ok) {
+        if (ok) g_suppressFocusReturn = true; // Keep newly launched game in the foreground!
         if (g_cfg.showNotifications) {
             g_toast.Show(ok ? ToastKind::Success : ToastKind::Error,
                          ok ? (L"已启动 " + name) : (L"打开失败：" + name));
@@ -731,7 +834,10 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
             g_toast.Show(isError ? ToastKind::Error : ToastKind::Success, title);
         }
     };
-    cmdCb.onClosed = []() { UpdateTimersForCurrentState(); };
+    cmdCb.onClosed = []() {
+        MaybeRestorePreviousForeground();
+        UpdateTimersForCurrentState();
+    };
     g_commander.Create(g_hInst, std::move(cmdCb));
 
     g_toast.Create(g_hInst);

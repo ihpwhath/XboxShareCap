@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "spring.h"
 
 #include <functional>
 #include <vector>
@@ -53,8 +54,13 @@ private:
 
     void ApplyDwmStyle();
     void UpdateDpi(UINT newDpi);
+    void EnsureBackbuffer(HDC refDc, int w, int h);
+    void ReleaseBackbuffer();
+    void EnsureCachedIcon(int pxSize);
+    void StartAnimTimer();
+
     float CurrentLogicalH() const;
-    void ResizeToFit();
+    void  ResizeToFit();
     float S(float logicalPx) const { return logicalPx * (static_cast<float>(m_dpi) / 96.0f); }
     int   Si(float logicalPx) const { return static_cast<int>(S(logicalPx) + 0.5f); }
 
@@ -66,7 +72,7 @@ private:
     void OnAnimTick();
 
     HitId HitTest(int x, int y) const;
-    void  SyncToggleTargets(bool instant);
+    void  SyncSpringTargets(bool instant);
 
     HWND             m_hwnd         = nullptr;
     HINSTANCE        m_hInst        = nullptr;
@@ -76,10 +82,23 @@ private:
     bool             m_advancedOpen = false;
     UiCallbacks      m_cb{};
 
-    // Smooth toggle switch animations [0..1] for 3 core toggles
-    float m_toggleAnim[3]   = {1.0f, 0.0f, 1.0f};
-    float m_toggleTarget[3] = {1.0f, 0.0f, 1.0f};
-    bool  m_animActive      = false;
+    // Persistent backbuffer & cached app icon
+    HDC              m_memDC        = nullptr;
+    HBITMAP          m_hBmp         = nullptr;
+    HGDIOBJ          m_oldBmp       = nullptr;
+    int              m_bufW         = 0;
+    int              m_bufH         = 0;
+    void*            m_iconBmp      = nullptr; // Gdiplus::Bitmap*
+    int              m_iconPx       = 0;
+
+    // 120Hz iOS spring animations
+    AnimClock        m_clock{};
+    Spring           m_toggleSpring[3]{};
+    Spring           m_advSpring{};
+    Spring           m_segSpring{};
+    Spring           m_btnPress[2]{}; // 0 = Exit, 1 = HideToTray
+    bool             m_animActive   = false;
+    int              m_lastWinH     = 0;
 
     std::vector<HitRect> m_hits;
     HitId m_hoverId       = HitId::None;

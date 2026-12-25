@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "spring.h"
 
 #include <functional>
 #include <string>
@@ -18,11 +19,15 @@ struct OverlayCallbacks {
     std::function<void()>                           onLaunchSteamBigPicture;
     std::function<void()>                           onOpenFileManager;
     std::function<void(DWORD, const std::wstring&)> onKillGame;
+    std::function<void()>                           onSleep;
+    std::function<void()>                           onHibernate;
+    std::function<void()>                           onShutdown;
     std::function<void()>                           onClosed;
 };
 
-// Minimal dark-grey + Xbox-green Game Bar floating overlay triggered by the Xbox Guide button.
-// Clean title, live clock, and 6 spacious large-font action tiles — zero clutter text.
+// Apple-grade dark floating HUD triggered by the Xbox Guide button.
+// Features 120Hz iOS damped spring physics, specular glass rim lighting, liquid gliding
+// selection pills, real foreground focus takeover, and safe Power (Sleep/Hibernate/Shutdown) controls.
 class OverlayWindow {
 public:
     OverlayWindow() = default;
@@ -32,8 +37,12 @@ public:
     void Destroy();
 
     void Show();
-    void Hide();
-    bool IsVisible() const { return m_visible; }
+    void ShowPowerMenu();
+    void ShowShutdownConfirm();
+    void Hide();          // Smooth iOS spring close animation
+    void HideImmediate(); // Instant hide (before screenshot / suspend / commander)
+    bool IsVisible() const { return m_visible && !m_closing; }
+    bool IsWindowShown() const { return m_visible; }
 
     void SetForegroundTarget(const ForegroundTargetInfo& target);
 
@@ -47,14 +56,25 @@ private:
         ACT_STEAM_BP      = 2,
         ACT_FILE_MANAGER  = 3,
         ACT_KILL_GAME     = 4,
-        ACT_CLOSE_OVERLAY = 5,
-        ACT_COUNT         = 6,
+        ACT_POWER         = 5,
+        ACT_CLOSE_OVERLAY = 6,
+        ACT_COUNT         = 7,
+    };
+
+    enum PowerIndex : int {
+        PWR_CANCEL    = 0,
+        PWR_SLEEP     = 1,
+        PWR_HIBERNATE = 2,
+        PWR_SHUTDOWN  = 3,
+        PWR_COUNT     = 4,
     };
 
     enum class Mode : int {
         MainMenu        = 0,
         ConfirmKill     = 1,
         KillUnavailable = 2,
+        PowerMenu       = 3,
+        ConfirmShutdown = 4,
     };
 
     static LRESULT CALLBACK WndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -63,26 +83,59 @@ private:
     float S(float logicalPx) const { return logicalPx * m_scale; }
     int   Si(float logicalPx) const { return static_cast<int>(S(logicalPx) + 0.5f); }
 
+    void ShowInternal(Mode startMode);
     void PositionOnActiveMonitor();
+    void EnsureBackbuffer(int w, int h);
+    void ReleaseBackbuffer();
+    void EnsureCachedIcon(int pxSize);
+    void StartAnimTimer();
+    void OnAnimTick();
+    void FinishHide();
     void RenderLayered();
     int  HitTestButton(int x, int y) const;
     void ExecuteMainAction(int idx);
-    void ExecuteConfirmAction(int idx);
+    void ExecuteConfirmKillAction(int idx);
+    void ExecutePowerAction(int idx);
+    void ExecuteConfirmShutdownAction(int idx);
 
     HWND                 m_hwnd       = nullptr;
     HINSTANCE            m_hInst      = nullptr;
     UINT                 m_dpi        = 96;
     float                m_scale      = 1.0f;
     bool                 m_visible    = false;
+    bool                 m_closing    = false;
+    bool                 m_animActive = false;
     Mode                 m_mode       = Mode::MainMenu;
     int                  m_selected   = 0;
-    int                  m_confirmSel = 0; // 0 = Cancel (safe default), 1 = Confirm Kill
+    int                  m_confirmSel = 0; // 0 = Cancel (safe default), 1 = Confirm
+    int                  m_powerSel   = 0; // 0 = Cancel (safe default), 1 = Sleep, 2 = Hibernate, 3 = Shutdown
     int                  m_hoverIdx   = -1;
     int                  m_downIdx    = -1;
     bool                 m_tracking   = false;
-    float                m_fadeAlpha  = 0.0f;
+
+    // Persistent reusable 32-bit ARGB backbuffer & icon cache (zero per-frame allocation)
+    HDC                  m_memDC      = nullptr;
+    HBITMAP              m_hBmp       = nullptr;
+    HGDIOBJ              m_oldBmp     = nullptr;
+    int                  m_bufW       = 0;
+    int                  m_bufH       = 0;
+    void*                m_iconBmp    = nullptr; // Gdiplus::Bitmap*
+    int                  m_iconPx     = 0;
+
+    // iOS-style damped spring animation states
+    AnimClock            m_clock{};
+    Spring               m_openSpring{};
+    Spring               m_selSpring{};
+    Spring               m_confirmSpring{};
+    Spring               m_powerSpring{};
+    Spring               m_modeSpring{};
+    Spring               m_pressSpring{};
+    Spring               m_tileFocus[ACT_COUNT]{};
+    Spring               m_powerFocus[PWR_COUNT]{};
+
     RECT                 m_tileRects[ACT_COUNT]{};
     RECT                 m_confirmRects[2]{};
+    RECT                 m_powerRects[PWR_COUNT]{};
     ForegroundTargetInfo m_target{};
     OverlayCallbacks     m_cb{};
 };

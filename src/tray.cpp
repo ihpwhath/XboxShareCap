@@ -73,6 +73,14 @@ void TrayManager::ShowContextMenu(bool autoStartEnabled) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
+    HMENU pwrMenu = CreatePopupMenu();
+    if (pwrMenu) {
+        AppendMenuW(pwrMenu, MF_STRING, IDM_TRAY_SLEEP,     L"睡眠");
+        AppendMenuW(pwrMenu, MF_STRING, IDM_TRAY_HIBERNATE, L"休眠");
+        AppendMenuW(pwrMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(pwrMenu, MF_STRING, IDM_TRAY_SHUTDOWN,  L"关机...");
+    }
+
     AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN_SETTINGS,  L"打开设置");
     AppendMenuW(menu, MF_STRING, IDM_TRAY_TOGGLE_OVERLAY, L"Xbox 浮层");
     AppendMenuW(menu, MF_STRING, IDM_TRAY_FILE_MANAGER,   L"文件管理 (PadCommander)");
@@ -81,6 +89,9 @@ void TrayManager::ShowContextMenu(bool autoStartEnabled) {
     AppendMenuW(menu, MF_STRING, IDM_TRAY_SCREENSHOT,     L"截图 (Alt+F1)");
     AppendMenuW(menu, MF_STRING, IDM_TRAY_TOGGLE_REC,     L"录屏 (Alt+F9)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    if (pwrMenu) {
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(pwrMenu), L"电源");
+    }
     AppendMenuW(menu, MF_STRING | (autoStartEnabled ? MF_CHECKED : MF_UNCHECKED),
                 IDM_TRAY_AUTOSTART, L"开机自动启动");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);

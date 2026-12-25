@@ -21,7 +21,7 @@
 // Application identity
 inline constexpr wchar_t APP_NAME[]         = L"XboxShareCap";
 inline constexpr wchar_t APP_TITLE[]        = L"XboxShareCap";
-inline constexpr wchar_t APP_VERSION[]      = L"2.0.0";
+inline constexpr wchar_t APP_VERSION[]      = L"3.0.0";
 inline constexpr wchar_t WATCHDOG_MUTEX[]   = L"Local\\XboxShareCap_Watchdog_SingleInstance_v1";
 inline constexpr wchar_t WORKER_MUTEX[]     = L"Local\\XboxShareCap_Worker_SingleInstance_v1";
 inline constexpr wchar_t SHOW_UI_MSG_NAME[] = L"XboxShareCap_ShowSettingsWindow_v1";
@@ -49,6 +49,7 @@ enum AppTimers : UINT_PTR {
     TIMER_OVERLAY_ANIM       = 1010,
     TIMER_TOAST_ANIM         = 1011,
     TIMER_COMMANDER_ANIM     = 1012,
+    TIMER_OVERLAY_REC        = 1013,
 };
 
 enum OverlayNavKey : int {

@@ -11,28 +11,40 @@
 namespace {
 
 constexpr wchar_t PC_WND_CLASS[]  = L"XboxShareCap_PadCommanderWnd";
-constexpr float   PC_PAD          = 20.0f;
+constexpr float   PC_PAD          = 30.0f; // Headroom for spring shadow & sheet bounce
 constexpr float   PC_PANEL_W      = 1000.0f;
 constexpr float   PC_PANEL_H      = 620.0f;
 constexpr float   PC_LOGICAL_W    = PC_PANEL_W + PC_PAD * 2.0f;
 constexpr float   PC_LOGICAL_H    = PC_PANEL_H + PC_PAD * 2.0f;
 constexpr int     PC_VISIBLE_ROWS = 9;
 
-// Restrained Neutral Dark Grey + Xbox Green Palette
-const Gdiplus::Color PC_BG          (248,  17,  18,  20); // #111214
-const Gdiplus::Color PC_PANE_BG     (255,  24,  26,  29); // #181A1D
-const Gdiplus::Color PC_ROW_HOV     (255,  34,  37,  42); // #22252A
-const Gdiplus::Color PC_ROW_SEL     (255,  26,  42,  31); // subtle green-tinted graphite
-const Gdiplus::Color PC_BORDER      (255,  44,  48,  54); // #2C3036
-const Gdiplus::Color PC_DIVIDER     (255,  36,  39,  44);
+// Apple-grade Neutral Dark Material + Xbox Green Palette
+const Gdiplus::Color PC_BG_TOP      (248,  24,  26,  30);
+const Gdiplus::Color PC_BG_BOT      (248,  15,  16,  19);
+const Gdiplus::Color PC_RIM_TOP     ( 38, 255, 255, 255);
+const Gdiplus::Color PC_RIM_BOT     (  8, 255, 255, 255);
+const Gdiplus::Color PC_PANE_BG     (255,  23,  25,  29);
+const Gdiplus::Color PC_ROW_HOV     (255,  34,  37,  43);
+const Gdiplus::Color PC_BORDER      (255,  46,  50,  57);
+const Gdiplus::Color PC_DIVIDER     ( 24, 255, 255, 255);
 
-const Gdiplus::Color PC_TEXT_PRI    (255, 244, 245, 247); // #F4F5F7
-const Gdiplus::Color PC_TEXT_SEC    (255, 148, 154, 164); // #949AA4
+const Gdiplus::Color PC_TEXT_PRI    (255, 246, 247, 250);
+const Gdiplus::Color PC_TEXT_SEC    (255, 152, 158, 168);
 const Gdiplus::Color PC_TEXT_MUTED  (255, 104, 110, 120);
 
-const Gdiplus::Color PC_GREEN       (255,  34, 197,  94); // #22C55E
-const Gdiplus::Color PC_GREEN_XBOX  (255,  16, 124,  16); // #107C10
-const Gdiplus::Color PC_GREEN_BG    ( 42,  34, 197,  94);
+const Gdiplus::Color PC_GREEN       (255,  34, 197,  94);
+const Gdiplus::Color PC_GREEN_XBOX  (255,  16, 124,  16);
+
+Gdiplus::Color PcLerpColor(const Gdiplus::Color& a, const Gdiplus::Color& b, float t) {
+    t = std::max(0.0f, std::min(1.0f, t));
+    auto mix = [&](BYTE c1, BYTE c2) -> BYTE {
+        return static_cast<BYTE>(c1 + (c2 - c1) * t + 0.5f);
+    };
+    return Gdiplus::Color(mix(a.GetA(), b.GetA()),
+                          mix(a.GetR(), b.GetR()),
+                          mix(a.GetG(), b.GetG()),
+                          mix(a.GetB(), b.GetB()));
+}
 
 void PcAddRoundRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
     float d = std::min(r * 2.0f, std::min(w, h));
@@ -159,20 +171,6 @@ bool RunShellFileOp(UINT func, const std::vector<std::wstring>& srcs, const std:
     return (rc == 0 && !op.fAnyOperationsAborted);
 }
 
-void DrawAppIconFromResource(Gdiplus::Graphics& g, HINSTANCE hInst, float x, float y, float s) {
-    int pxSize = std::max(16, static_cast<int>(s + 0.5f));
-    HICON hIcon = static_cast<HICON>(LoadImageW(
-        hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, pxSize, pxSize, LR_DEFAULTCOLOR));
-    if (hIcon) {
-        Gdiplus::Bitmap* bmp = Gdiplus::Bitmap::FromHICON(hIcon);
-        if (bmp) {
-            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-            g.DrawImage(bmp, x, y, s, s);
-            delete bmp;
-        }
-        DestroyIcon(hIcon);
-    }
-}
 
 void DrawDriveGlyph(Gdiplus::Graphics& g, float cx, float cy, float s, const Gdiplus::Color& col) {
     Gdiplus::Pen pen(col, std::max(1.5f, s * 0.08f));
@@ -258,7 +256,128 @@ void PadCommanderWindow::Destroy() {
         DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
     }
-    m_visible = false;
+    ReleaseBackbuffer();
+    if (m_iconBmp) {
+        delete static_cast<Gdiplus::Bitmap*>(m_iconBmp);
+        m_iconBmp = nullptr;
+        m_iconPx  = 0;
+    }
+    m_visible    = false;
+    m_closing    = false;
+    m_animActive = false;
+}
+
+void PadCommanderWindow::EnsureBackbuffer(int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    if (m_memDC && m_hBmp && m_bufW == w && m_bufH == h) return;
+    ReleaseBackbuffer();
+
+    HDC hScreen = GetDC(nullptr);
+    m_memDC = CreateCompatibleDC(hScreen);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = w;
+    bmi.bmiHeader.biHeight      = -h;
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    m_hBmp = CreateDIBSection(m_memDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (m_hBmp) {
+        m_oldBmp = SelectObject(m_memDC, m_hBmp);
+        m_bufW   = w;
+        m_bufH   = h;
+    }
+    ReleaseDC(nullptr, hScreen);
+}
+
+void PadCommanderWindow::ReleaseBackbuffer() {
+    if (m_memDC) {
+        if (m_oldBmp) {
+            SelectObject(m_memDC, m_oldBmp);
+            m_oldBmp = nullptr;
+        }
+        if (m_hBmp) {
+            DeleteObject(m_hBmp);
+            m_hBmp = nullptr;
+        }
+        DeleteDC(m_memDC);
+        m_memDC = nullptr;
+    }
+    m_bufW = 0;
+    m_bufH = 0;
+}
+
+void PadCommanderWindow::EnsureCachedIcon(int pxSize) {
+    if (m_iconBmp && m_iconPx == pxSize) return;
+    if (m_iconBmp) {
+        delete static_cast<Gdiplus::Bitmap*>(m_iconBmp);
+        m_iconBmp = nullptr;
+    }
+    m_iconPx = pxSize;
+    HICON hIcon = static_cast<HICON>(LoadImageW(
+        m_hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, pxSize, pxSize, LR_DEFAULTCOLOR));
+    if (hIcon) {
+        m_iconBmp = Gdiplus::Bitmap::FromHICON(hIcon);
+        DestroyIcon(hIcon);
+    }
+}
+
+void PadCommanderWindow::StartAnimTimer() {
+    if (!m_hwnd) return;
+    if (!m_animActive) {
+        m_animActive = true;
+        m_clock.Reset();
+        SetTimer(m_hwnd, TIMER_COMMANDER_ANIM, 8, nullptr);
+    }
+}
+
+void PadCommanderWindow::SyncPaneSprings(bool snap) {
+    for (int i = 0; i < 2; ++i) {
+        const float scr = static_cast<float>(m_panes[i].scrollTop);
+        const float sel = static_cast<float>(m_panes[i].selected);
+        const float foc = (i == m_activePane) ? 1.0f : 0.0f;
+        if (snap) {
+            m_scrollSpring[i].Snap(scr);
+            m_selSpring[i].Snap(sel);
+            m_paneFocus[i].Snap(foc);
+        } else {
+            m_scrollSpring[i].target = scr;
+            m_selSpring[i].target    = sel;
+            m_paneFocus[i].target    = foc;
+        }
+    }
+}
+
+void PadCommanderWindow::OnAnimTick() {
+    if (!m_hwnd || !m_visible) return;
+    const float dt = m_clock.Tick();
+
+    bool moving = false;
+    if (m_closing) {
+        moving |= m_openSpring.Step(dt, 0.19f, 0.96f);
+        if (m_openSpring.value <= 0.025f) {
+            FinishHide();
+            return;
+        }
+    } else {
+        moving |= m_openSpring.Step(dt, 0.34f, 0.82f);
+    }
+
+    for (int i = 0; i < 2; ++i) {
+        moving |= m_scrollSpring[i].Step(dt, 0.25f, 0.88f);
+        moving |= m_selSpring[i].Step(dt, 0.20f, 0.82f);
+        moving |= m_paneFocus[i].Step(dt, 0.24f, 0.88f);
+    }
+    moving |= m_menuSpring.Step(dt, 0.26f, 0.82f);
+    moving |= m_menuSelSpring.Step(dt, 0.20f, 0.82f);
+
+    RenderLayered();
+
+    if (!moving && !m_closing) {
+        KillTimer(m_hwnd, TIMER_COMMANDER_ANIM);
+        m_animActive = false;
+    }
 }
 
 void PadCommanderWindow::PositionOnActiveMonitor() {
@@ -291,7 +410,13 @@ void PadCommanderWindow::PositionOnActiveMonitor() {
 
 void PadCommanderWindow::Show() {
     if (!m_hwnd) return;
-    PositionOnActiveMonitor();
+
+    const bool wasClosing = m_closing;
+    if (!m_visible) {
+        PositionOnActiveMonitor();
+        m_openSpring.Snap(0.0f);
+        m_openSpring.velocity = 1.6f;
+    }
 
     if (!m_initialized) {
         LoadPaneRoot(m_panes[0]);
@@ -317,24 +442,48 @@ void PadCommanderWindow::Show() {
     m_menuOpen  = false;
     m_menuSel   = 0;
     m_visible   = true;
+    m_closing   = false;
     m_hover     = {-1, 0, -1};
-    m_fadeAlpha = 0.18f;
+
+    m_openSpring.target = 1.0f;
+    m_menuSpring.Snap(0.0f);
+    m_menuSelSpring.Snap(0.0f);
+    SyncPaneSprings(true);
 
     RenderLayered();
-    ShowWindow(m_hwnd, SW_SHOW);
-    SetForegroundWindow(m_hwnd);
-    SetFocus(m_hwnd);
-    SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-    SetTimer(m_hwnd, TIMER_COMMANDER_ANIM, 16, nullptr);
+    if (!wasClosing) {
+        ShowWindow(m_hwnd, SW_SHOW);
+    }
+    ForceForegroundWindow(m_hwnd);
+    StartAnimTimer();
 }
 
 void PadCommanderWindow::Hide() {
+    if (!m_hwnd || !m_visible || m_closing) return;
+    m_closing           = true;
+    m_menuOpen          = false;
+    m_menuSpring.target = 0.0f;
+    m_openSpring.target = 0.0f;
+    StartAnimTimer();
+}
+
+void PadCommanderWindow::HideImmediate() {
     if (!m_hwnd || !m_visible) return;
-    m_visible  = false;
-    m_menuOpen = false;
+    FinishHide();
+}
+
+void PadCommanderWindow::FinishHide() {
+    if (!m_hwnd) return;
+    const bool wasVisible = m_visible;
+    m_visible    = false;
+    m_closing    = false;
+    m_animActive = false;
+    m_menuOpen   = false;
     KillTimer(m_hwnd, TIMER_COMMANDER_ANIM);
     ShowWindow(m_hwnd, SW_HIDE);
-    if (m_cb.onClosed) m_cb.onClosed();
+    if (wasVisible && m_cb.onClosed) {
+        m_cb.onClosed();
+    }
 }
 
 void PadCommanderWindow::LoadPaneRoot(Pane& pane, const std::wstring& selectPath) {
@@ -471,6 +620,8 @@ void PadCommanderWindow::OpenSelected() {
 
     if (item.kind == EntryKind::Drive || item.kind == EntryKind::Folder) {
         LoadPaneDir(pane, item.fullPath);
+        m_scrollSpring[m_activePane].Snap(static_cast<float>(pane.scrollTop));
+        m_selSpring[m_activePane].Snap(static_cast<float>(pane.selected));
         RenderLayered();
         return;
     }
@@ -485,8 +636,9 @@ void PadCommanderWindow::OpenSelected() {
         SW_SHOWNORMAL);
     const bool ok = (reinterpret_cast<INT_PTR>(res) > 32);
 
-    Hide();
+    // Fire onLaunched BEFORE HideImmediate so main loop knows not to restore focus back to old window
     if (m_cb.onLaunched) m_cb.onLaunched(item.name, item.fullPath, isExe, ok);
+    HideImmediate();
 }
 
 void PadCommanderWindow::GoParentOrClose() {
@@ -500,6 +652,8 @@ void PadCommanderWindow::GoParentOrClose() {
     std::wstring parent = ParentOf(pane.path);
     if (parent.empty()) LoadPaneRoot(pane, prev);
     else LoadPaneDir(pane, parent, leaf);
+    m_scrollSpring[m_activePane].Snap(static_cast<float>(pane.scrollTop));
+    m_selSpring[m_activePane].Snap(static_cast<float>(pane.selected));
     RenderLayered();
 }
 
@@ -517,7 +671,8 @@ void PadCommanderWindow::ToggleMarkSelected() {
         pane.selected++;
         EnsureVisible(pane);
     }
-    RenderLayered();
+    SyncPaneSprings(false);
+    StartAnimTimer();
 }
 
 std::vector<std::wstring> PadCommanderWindow::GatherTargetPaths(const Pane& pane) const {
@@ -532,9 +687,10 @@ std::vector<std::wstring> PadCommanderWindow::GatherTargetPaths(const Pane& pane
 }
 
 void PadCommanderWindow::ExecuteMenuAction(int idx) {
-    m_menuOpen = false;
-    Pane& src  = m_panes[m_activePane];
-    Pane& dst  = m_panes[1 - m_activePane];
+    m_menuOpen          = false;
+    m_menuSpring.target = 0.0f;
+    Pane& src           = m_panes[m_activePane];
+    Pane& dst           = m_panes[1 - m_activePane];
 
     switch (idx) {
         case PA_COPY:
@@ -548,6 +704,7 @@ void PadCommanderWindow::ExecuteMenuAction(int idx) {
             if (ok) {
                 if (!src.path.empty()) LoadPaneDir(src, src.path);
                 if (!dst.path.empty()) LoadPaneDir(dst, dst.path);
+                SyncPaneSprings(true);
                 if (m_cb.onStatusToast) m_cb.onStatusToast(idx == PA_COPY ? L"复制完成" : L"移动完成", false);
             } else if (m_cb.onStatusToast) {
                 m_cb.onStatusToast(idx == PA_COPY ? L"复制失败" : L"移动失败", true);
@@ -560,6 +717,7 @@ void PadCommanderWindow::ExecuteMenuAction(int idx) {
             bool ok = RunShellFileOp(FO_DELETE, paths, L"", true);
             if (ok) {
                 if (!src.path.empty()) LoadPaneDir(src, src.path);
+                SyncPaneSprings(true);
                 if (m_cb.onStatusToast) m_cb.onStatusToast(L"已移至回收站", false);
             } else if (m_cb.onStatusToast) {
                 m_cb.onStatusToast(L"删除失败", true);
@@ -578,18 +736,21 @@ void PadCommanderWindow::ExecuteMenuAction(int idx) {
             }
             if (CreateDirectoryW(full.c_str(), nullptr)) {
                 LoadPaneDir(src, src.path, name);
+                SyncPaneSprings(true);
                 if (m_cb.onStatusToast) m_cb.onStatusToast(L"已创建：" + name, false);
             }
             break;
         }
         case PA_DRIVES:
             LoadPaneRoot(src);
+            SyncPaneSprings(true);
             break;
         case PA_REFRESH:
             for (int i = 0; i < 2; ++i) {
                 if (m_panes[i].path.empty()) LoadPaneRoot(m_panes[i]);
                 else LoadPaneDir(m_panes[i], m_panes[i].path);
             }
+            SyncPaneSprings(true);
             break;
         case PA_CLOSE:
             Hide();
@@ -597,21 +758,23 @@ void PadCommanderWindow::ExecuteMenuAction(int idx) {
         default:
             break;
     }
-    RenderLayered();
+    StartAnimTimer();
 }
 
 void PadCommanderWindow::HandleNav(OverlayNavKey key) {
-    if (!m_visible) return;
+    if (!IsVisible()) return;
 
     if (m_menuOpen) {
         switch (key) {
             case OVNAV_UP:
                 m_menuSel = (m_menuSel - 1 + PA_COUNT) % PA_COUNT;
-                RenderLayered();
+                m_menuSelSpring.target = static_cast<float>(m_menuSel);
+                StartAnimTimer();
                 break;
             case OVNAV_DOWN:
                 m_menuSel = (m_menuSel + 1) % PA_COUNT;
-                RenderLayered();
+                m_menuSelSpring.target = static_cast<float>(m_menuSel);
+                StartAnimTimer();
                 break;
             case OVNAV_A:
                 ExecuteMenuAction(m_menuSel);
@@ -619,7 +782,8 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
             case OVNAV_B:
             case OVNAV_Y:
                 m_menuOpen = false;
-                RenderLayered();
+                m_menuSpring.target = 0.0f;
+                StartAnimTimer();
                 break;
             default:
                 break;
@@ -633,34 +797,46 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
             if (!pane.entries.empty() && pane.selected > 0) {
                 pane.selected--;
                 EnsureVisible(pane);
-                RenderLayered();
+                SyncPaneSprings(false);
+                StartAnimTimer();
             }
             break;
         case OVNAV_DOWN:
             if (!pane.entries.empty() && pane.selected + 1 < static_cast<int>(pane.entries.size())) {
                 pane.selected++;
                 EnsureVisible(pane);
-                RenderLayered();
+                SyncPaneSprings(false);
+                StartAnimTimer();
             }
             break;
         case OVNAV_LEFT:
-            if (m_activePane != 0) { m_activePane = 0; RenderLayered(); }
+            if (m_activePane != 0) {
+                m_activePane = 0;
+                SyncPaneSprings(false);
+                StartAnimTimer();
+            }
             break;
         case OVNAV_RIGHT:
-            if (m_activePane != 1) { m_activePane = 1; RenderLayered(); }
+            if (m_activePane != 1) {
+                m_activePane = 1;
+                SyncPaneSprings(false);
+                StartAnimTimer();
+            }
             break;
         case OVNAV_LB:
             if (!pane.entries.empty()) {
                 pane.selected = std::max(0, pane.selected - PC_VISIBLE_ROWS);
                 EnsureVisible(pane);
-                RenderLayered();
+                SyncPaneSprings(false);
+                StartAnimTimer();
             }
             break;
         case OVNAV_RB:
             if (!pane.entries.empty()) {
                 pane.selected = std::min(static_cast<int>(pane.entries.size()) - 1, pane.selected + PC_VISIBLE_ROWS);
                 EnsureVisible(pane);
-                RenderLayered();
+                SyncPaneSprings(false);
+                StartAnimTimer();
             }
             break;
         case OVNAV_A:
@@ -675,7 +851,9 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
         case OVNAV_Y:
             m_menuOpen = true;
             m_menuSel  = 0;
-            RenderLayered();
+            m_menuSelSpring.Snap(0.0f);
+            m_menuSpring.target = 1.0f;
+            StartAnimTimer();
             break;
         default:
             break;
@@ -719,13 +897,17 @@ LRESULT PadCommanderWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
                 case VK_DOWN:   HandleNav(OVNAV_DOWN);  return 0;
                 case VK_LEFT:   HandleNav(OVNAV_LEFT);  return 0;
                 case VK_RIGHT:  HandleNav(OVNAV_RIGHT); return 0;
-                case VK_TAB:    m_activePane = 1 - m_activePane; RenderLayered(); return 0;
+                case VK_TAB:
+                    m_activePane = 1 - m_activePane;
+                    SyncPaneSprings(false);
+                    StartAnimTimer();
+                    return 0;
                 case VK_PRIOR:  HandleNav(OVNAV_LB);    return 0;
                 case VK_NEXT:   HandleNav(OVNAV_RB);    return 0;
                 case VK_RETURN: HandleNav(OVNAV_A);     return 0;
                 case VK_BACK:   HandleNav(OVNAV_B);     return 0;
                 case VK_ESCAPE:
-                    if (m_menuOpen) { m_menuOpen = false; RenderLayered(); }
+                    if (m_menuOpen) { m_menuOpen = false; m_menuSpring.target = 0.0f; StartAnimTimer(); }
                     else Hide();
                     return 0;
                 case VK_SPACE:  HandleNav(OVNAV_X);     return 0;
@@ -734,6 +916,7 @@ LRESULT PadCommanderWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case WM_MOUSEMOVE: {
+            if (!IsVisible()) return 0;
             if (!m_tracking) {
                 TRACKMOUSEEVENT tme{};
                 tme.cbSize    = sizeof(tme);
@@ -745,8 +928,13 @@ LRESULT PadCommanderWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
             HitTarget h = HitTest(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
             if (h.kind != m_hover.kind || h.pane != m_hover.pane || h.idx != m_hover.idx) {
                 m_hover = h;
-                if (h.kind == 2) m_menuSel = h.idx;
-                RenderLayered();
+                if (h.kind == 2) {
+                    m_menuSel = h.idx;
+                    m_menuSelSpring.target = static_cast<float>(h.idx);
+                    StartAnimTimer();
+                } else {
+                    RenderLayered();
+                }
             }
             return 0;
         }
@@ -755,11 +943,12 @@ LRESULT PadCommanderWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
             m_tracking = false;
             if (m_hover.kind != -1) {
                 m_hover = {-1, 0, -1};
-                RenderLayered();
+                if (IsVisible()) RenderLayered();
             }
             return 0;
 
         case WM_LBUTTONUP: {
+            if (!IsVisible()) return 0;
             HitTarget h = HitTest(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
             if (h.kind == 0) {
                 Hide();
@@ -772,29 +961,33 @@ LRESULT PadCommanderWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
                     m_activePane = h.pane;
                     m_panes[h.pane].selected = h.idx;
                     EnsureVisible(m_panes[h.pane]);
-                    RenderLayered();
+                    SyncPaneSprings(false);
+                    StartAnimTimer();
                 }
             } else if (m_menuOpen) {
                 m_menuOpen = false;
-                RenderLayered();
+                m_menuSpring.target = 0.0f;
+                StartAnimTimer();
             }
             return 0;
         }
 
         case WM_RBUTTONUP:
-            if (m_menuOpen) { m_menuOpen = false; RenderLayered(); }
+            if (!IsVisible()) return 0;
+            if (m_menuOpen) { m_menuOpen = false; m_menuSpring.target = 0.0f; StartAnimTimer(); }
             else GoParentOrClose();
             return 0;
 
         case WM_MOUSEWHEEL: {
-            if (!m_menuOpen) {
+            if (IsVisible() && !m_menuOpen) {
                 short delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 Pane& pane  = m_panes[m_activePane];
                 int maxScr  = std::max(0, static_cast<int>(pane.entries.size()) - PC_VISIBLE_ROWS);
-                int next    = std::max(0, std::min(maxScr, pane.scrollTop + (delta > 0 ? -2 : 2)));
+                int next    = std::max(0, std::min(maxScr, pane.scrollTop + (delta > 0 ? -3 : 3)));
                 if (next != pane.scrollTop) {
                     pane.scrollTop = next;
-                    RenderLayered();
+                    SyncPaneSprings(false);
+                    StartAnimTimer();
                 }
             }
             return 0;
@@ -812,12 +1005,7 @@ LRESULT PadCommanderWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_TIMER:
             if (wParam == TIMER_COMMANDER_ANIM) {
-                m_fadeAlpha += 0.16f;
-                if (m_fadeAlpha >= 1.0f) {
-                    m_fadeAlpha = 1.0f;
-                    KillTimer(m_hwnd, TIMER_COMMANDER_ANIM);
-                }
-                if (m_visible) RenderLayered();
+                OnAnimTick();
                 return 0;
             }
             break;
@@ -832,25 +1020,17 @@ void PadCommanderWindow::RenderLayered() {
     const int H = Si(PC_LOGICAL_H);
     if (W <= 0 || H <= 0) return;
 
+    EnsureBackbuffer(W, H);
+    if (!m_memDC || !m_hBmp) return;
+
     HDC hScreen = GetDC(nullptr);
-    HDC memDC   = CreateCompatibleDC(hScreen);
-
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth       = W;
-    bmi.bmiHeader.biHeight      = -H;
-    bmi.bmiHeader.biPlanes      = 1;
-    bmi.bmiHeader.biBitCount    = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void* bits = nullptr;
-    HBITMAP hBmp   = CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    HGDIOBJ oldBmp = SelectObject(memDC, hBmp);
-
     m_rowHits.clear();
 
+    const float openP = m_openSpring.value;
+    const float alpha = std::max(0.0f, std::min(1.0f, openP * 1.18f));
+
     {
-        Gdiplus::Graphics g(memDC);
+        Gdiplus::Graphics g(m_memDC);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
@@ -860,23 +1040,38 @@ void PadCommanderWindow::RenderLayered() {
         const float py = S(PC_PAD);
         const float pw = S(PC_PANEL_W);
         const float ph = S(PC_PANEL_H);
-        const float pr = S(22);
+        const float pr = S(24);
 
-        // Ambient shadow
-        for (int i = 4; i >= 1; --i) {
-            float spread = S(static_cast<float>(i) * 3.4f);
-            float yOff   = S(static_cast<float>(i) * 1.5f);
-            BYTE  alpha  = static_cast<BYTE>(14 + (5 - i) * 7);
-            Gdiplus::SolidBrush sh(Gdiplus::Color(alpha, 0, 0, 0));
-            PcFillRoundRect(g, sh, px - spread * 0.5f, py - spread * 0.25f + yOff,
-                            pw + spread, ph + spread * 0.75f, pr + spread * 0.35f);
+        // iOS spring sheet entrance/dismiss transform
+        const float sheetScale = 0.92f + 0.08f * openP;
+        const float slideY     = (1.0f - openP) * S(22.0f);
+        const float pivotX     = px + pw * 0.5f;
+        const float pivotY     = py + ph * 0.5f;
+        g.TranslateTransform(pivotX, pivotY + slideY);
+        g.ScaleTransform(sheetScale, sheetScale);
+        g.TranslateTransform(-pivotX, -pivotY);
+
+        // Multi-layer ambient + contact drop shadow
+        for (int i = 5; i >= 1; --i) {
+            float spread = S(static_cast<float>(i) * 3.2f);
+            float yOff   = S(static_cast<float>(i) * 1.6f);
+            BYTE  sa     = static_cast<BYTE>(11 + (6 - i) * 7);
+            Gdiplus::SolidBrush sh(Gdiplus::Color(sa, 0, 0, 0));
+            PcFillRoundRect(g, sh, px - spread * 0.5f, py - spread * 0.2f + yOff,
+                            pw + spread, ph + spread * 0.8f, pr + spread * 0.35f);
         }
 
-        // Clean neutral dark grey frame
-        Gdiplus::SolidBrush bgBrush(PC_BG);
-        PcFillRoundRect(g, bgBrush, px, py, pw, ph, pr);
+        // Apple-grade vertical dark surface luminance gradient + specular top rim
+        Gdiplus::LinearGradientBrush bgGrad(
+            Gdiplus::PointF(px, py), Gdiplus::PointF(px, py + ph), PC_BG_TOP, PC_BG_BOT);
+        PcFillRoundRect(g, bgGrad, px, py, pw, ph, pr);
         Gdiplus::Pen outerPen(PC_BORDER, S(1.1f));
         PcDrawRoundRect(g, outerPen, px, py, pw, ph, pr);
+
+        Gdiplus::LinearGradientBrush rimGrad(
+            Gdiplus::PointF(px, py), Gdiplus::PointF(px, py + ph * 0.35f), PC_RIM_TOP, PC_RIM_BOT);
+        Gdiplus::Pen rimPen(&rimGrad, S(1.0f));
+        PcDrawRoundRect(g, rimPen, px + S(1.0f), py + S(1.0f), pw - S(2.0f), ph - S(2.0f), pr - S(1.0f));
 
         // Crisp large typography
         Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
@@ -915,11 +1110,16 @@ void PadCommanderWindow::RenderLayered() {
         Gdiplus::SolidBrush greenBrush(PC_GREEN);
 
         // ====================================================================
-        // Minimal Clean Header (Title + Close Button only, ZERO clutter text)
+        // Minimal Clean Header (Cached Icon + Title + Close Button)
         // ====================================================================
-        const float padX = S(24);
-        const float hdrY = py + S(18);
-        DrawAppIconFromResource(g, m_hInst, px + padX, hdrY, S(28));
+        const float padX  = S(24);
+        const float hdrY  = py + S(18);
+        const float iconS = S(28);
+        EnsureCachedIcon(std::max(16, static_cast<int>(iconS + 0.5f)));
+        if (m_iconBmp) {
+            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            g.DrawImage(static_cast<Gdiplus::Bitmap*>(m_iconBmp), px + padX, hdrY, iconS, iconS);
+        }
         g.DrawString(L"PadCommander", -1, &fTitle,
                      Gdiplus::RectF(px + padX + S(40), hdrY - S(2), S(260), S(32)), &sfLeft, &priBrush);
 
@@ -940,31 +1140,34 @@ void PadCommanderWindow::RenderLayered() {
         g.DrawLine(&clsPen, ccx + crd, ccy - crd, ccx - crd, ccy + crd);
 
         // ====================================================================
-        // Dual Panes (Left & Right)
+        // Dual Panes with Smooth Active Focus Crossfade & Inertial Scrolling
         // ====================================================================
         const float panesTop = py + S(66);
         const float panesH   = ph - S(90);
         const float paneGap  = S(16);
         const float paneW    = (pw - padX * 2.0f - paneGap) * 0.5f;
-        const float paneR    = S(16);
+        const float paneR    = S(18);
 
         for (int p = 0; p < 2; ++p) {
-            const float x = px + padX + p * (paneW + paneGap);
-            const Pane& pane = m_panes[p];
+            const float x     = px + padX + p * (paneW + paneGap);
+            const Pane& pane  = m_panes[p];
+            const float focus = std::max(0.0f, std::min(1.0f, m_paneFocus[p].value));
             const bool active = (p == m_activePane);
 
             Gdiplus::SolidBrush pb(PC_PANE_BG);
             PcFillRoundRect(g, pb, x, panesTop, paneW, panesH, paneR);
 
-            Gdiplus::Pen pp(active ? PC_GREEN : PC_BORDER, active ? S(1.6f) : S(1.0f));
+            Gdiplus::Color paneBorderCol = PcLerpColor(PC_BORDER, PC_GREEN, focus);
+            Gdiplus::Pen pp(paneBorderCol, S(1.0f + 0.65f * focus));
             PcDrawRoundRect(g, pp, x, panesTop, paneW, panesH, paneR);
 
             // Pane Path Header (46px)
             const float hdrH = S(46);
             std::wstring hdrText = pane.path.empty() ? L"此电脑" : pane.path;
+            Gdiplus::SolidBrush hdrBrush(PcLerpColor(PC_TEXT_SEC, PC_TEXT_PRI, focus));
             g.DrawString(hdrText.c_str(), -1, &fPaneHdr,
                          Gdiplus::RectF(x + S(16), panesTop, paneW - S(74), hdrH),
-                         &sfPath, active ? &priBrush : &secBrush);
+                         &sfPath, &hdrBrush);
 
             if (!pane.marked.empty()) {
                 wchar_t mk[24]{};
@@ -976,7 +1179,7 @@ void PadCommanderWindow::RenderLayered() {
             Gdiplus::Pen dp(PC_DIVIDER, S(1.0f));
             g.DrawLine(&dp, x + S(14), panesTop + hdrH, x + paneW - S(14), panesTop + hdrH);
 
-            // Entries list (9 spacious rows)
+            // Clipped inertial scrolling list viewport
             const float listTop = panesTop + hdrH + S(8);
             const float listH   = panesH - hdrH - S(16);
             const float rowH    = listH / static_cast<float>(PC_VISIBLE_ROWS);
@@ -986,44 +1189,57 @@ void PadCommanderWindow::RenderLayered() {
                 g.DrawString(em.c_str(), -1, &fItem,
                              Gdiplus::RectF(x, listTop + listH * 0.38f, paneW, S(34)), &sfCenter, &mutedBrush);
             } else {
-                const int n = static_cast<int>(pane.entries.size());
-                for (int vis = 0; vis < PC_VISIBLE_ROWS; ++vis) {
-                    const int idx = pane.scrollTop + vis;
-                    if (idx >= n) break;
+                const int   n       = static_cast<int>(pane.entries.size());
+                const float scrollF = m_scrollSpring[p].value;
+                const float rx      = x + S(8);
+                const float rw      = paneW - S(22);
+                const float rh      = rowH - S(4);
 
+                Gdiplus::GraphicsState clipState = g.Save();
+                g.SetClip(Gdiplus::RectF(x + S(4), listTop - S(2), paneW - S(16), listH + S(4)));
+
+                // Smooth gliding Xbox-green row selection highlight behind rows
+                if (focus > 0.02f) {
+                    const float pillY = listTop + (m_selSpring[p].value - scrollF) * rowH;
+                    if (pillY + rh >= listTop - S(6) && pillY <= listTop + listH + S(6)) {
+                        BYTE fillA = static_cast<BYTE>(255.0f * focus);
+                        BYTE edgeA = static_cast<BYTE>(255.0f * focus);
+                        Gdiplus::SolidBrush sb(Gdiplus::Color(fillA, 26, 46, 33));
+                        PcFillRoundRect(g, sb, rx, pillY, rw, rh, S(11));
+                        Gdiplus::Pen sp(Gdiplus::Color(edgeA, 34, 197, 94), S(1.55f));
+                        PcDrawRoundRect(g, sp, rx, pillY, rw, rh, S(11));
+                    }
+                }
+
+                const int firstIdx = std::max(0, static_cast<int>(std::floor(scrollF)) - 1);
+                const int lastIdx  = std::min(n - 1, static_cast<int>(std::ceil(scrollF)) + PC_VISIBLE_ROWS);
+
+                for (int idx = firstIdx; idx <= lastIdx; ++idx) {
                     const Entry& e  = pane.entries[idx];
-                    const float ry  = listTop + vis * rowH;
-                    const float rx  = x + S(8);
-                    const float rw  = paneW - S(22);
-                    const float rh  = rowH - S(4);
+                    const float ry  = listTop + (static_cast<float>(idx) - scrollF) * rowH;
 
-                    m_rowHits.push_back({
-                        { static_cast<LONG>(rx), static_cast<LONG>(ry),
-                          static_cast<LONG>(rx + rw), static_cast<LONG>(ry + rh) },
-                        p, idx
-                    });
+                    if (ry + rh > listTop && ry < listTop + listH) {
+                        m_rowHits.push_back({
+                            { static_cast<LONG>(rx), static_cast<LONG>(std::max(listTop, ry)),
+                              static_cast<LONG>(rx + rw), static_cast<LONG>(std::min(listTop + listH, ry + rh)) },
+                            p, idx
+                        });
+                    }
 
                     const bool sel    = (active && idx == pane.selected);
                     const bool hov    = (!m_menuOpen && m_hover.kind == 1 && m_hover.pane == p && m_hover.idx == idx);
                     const bool marked = (pane.marked.find(e.fullPath) != pane.marked.end());
 
-                    if (sel) {
-                        Gdiplus::SolidBrush sb(PC_ROW_SEL);
-                        PcFillRoundRect(g, sb, rx, ry, rw, rh, S(10));
-                        Gdiplus::Pen sp(PC_GREEN, S(1.5f));
-                        PcDrawRoundRect(g, sp, rx, ry, rw, rh, S(10));
-                    } else if (hov) {
+                    if (hov && !sel) {
                         Gdiplus::SolidBrush hb(PC_ROW_HOV);
-                        PcFillRoundRect(g, hb, rx, ry, rw, rh, S(10));
+                        PcFillRoundRect(g, hb, rx, ry, rw, rh, S(11));
                     }
 
-                    // Mark indicator bar on far left
                     if (marked) {
                         Gdiplus::SolidBrush mb(PC_GREEN);
                         PcFillRoundRect(g, mb, rx + S(4), ry + S(8), S(3.5f), rh - S(16), S(2));
                     }
 
-                    // Crisp monochrome / Xbox-green vector glyph
                     const float icx = rx + S(24);
                     const float icy = ry + rh * 0.5f;
                     const float ics = S(20);
@@ -1050,7 +1266,9 @@ void PadCommanderWindow::RenderLayered() {
                     }
                 }
 
-                // Slim scrollbar when pane scrolls
+                g.Restore(clipState);
+
+                // Smooth spring scrollbar thumb
                 if (n > PC_VISIBLE_ROWS) {
                     const float sbx = x + paneW - S(9);
                     const float sbw = S(3.5f);
@@ -1058,18 +1276,20 @@ void PadCommanderWindow::RenderLayered() {
                     PcFillRoundRect(g, track, sbx, listTop, sbw, listH, sbw * 0.5f);
                     float ratio = static_cast<float>(PC_VISIBLE_ROWS) / static_cast<float>(n);
                     float th    = std::max(S(26), listH * ratio);
-                    float frac  = static_cast<float>(pane.scrollTop) / static_cast<float>(n - PC_VISIBLE_ROWS);
-                    Gdiplus::SolidBrush thumb(active ? PC_GREEN : PC_TEXT_MUTED);
+                    float frac  = std::max(0.0f, std::min(1.0f, scrollF / static_cast<float>(n - PC_VISIBLE_ROWS)));
+                    Gdiplus::SolidBrush thumb(PcLerpColor(PC_TEXT_MUTED, PC_GREEN, focus));
                     PcFillRoundRect(g, thumb, sbx, listTop + (listH - th) * frac, sbw, th, sbw * 0.5f);
                 }
             }
         }
 
         // ====================================================================
-        // PadCommander Actions Modal (triggered by Y / F9)
+        // iOS Spring Actions Sheet Popover (triggered by Y / F9)
         // ====================================================================
-        if (m_menuOpen) {
-            Gdiplus::SolidBrush dim(Gdiplus::Color(150, 10, 11, 13));
+        const float mp = std::max(0.0f, std::min(1.2f, m_menuSpring.value));
+        if (mp > 0.015f) {
+            const float mpClamped = std::min(1.0f, mp);
+            Gdiplus::SolidBrush dim(Gdiplus::Color(static_cast<BYTE>(155.0f * mpClamped), 8, 9, 11));
             PcFillRoundRect(g, dim, px, py, pw, ph, pr);
 
             const float mw   = S(320);
@@ -1078,10 +1298,19 @@ void PadCommanderWindow::RenderLayered() {
             const float mx   = px + (pw - mw) * 0.5f;
             const float my   = py + (ph - mh) * 0.5f;
 
-            Gdiplus::SolidBrush mbg(PC_PANE_BG);
-            PcFillRoundRect(g, mbg, mx, my, mw, mh, S(18));
+            Gdiplus::GraphicsState ms = g.Save();
+            const float mScale = 0.88f + 0.12f * mp;
+            const float mcx    = mx + mw * 0.5f;
+            const float mcy    = my + mh * 0.5f;
+            g.TranslateTransform(mcx, mcy);
+            g.ScaleTransform(mScale, mScale);
+            g.TranslateTransform(-mcx, -mcy);
+
+            Gdiplus::LinearGradientBrush mbg(
+                Gdiplus::PointF(mx, my), Gdiplus::PointF(mx, my + mh), PC_BG_TOP, PC_BG_BOT);
+            PcFillRoundRect(g, mbg, mx, my, mw, mh, S(20));
             Gdiplus::Pen mbdr(PC_GREEN, S(1.4f));
-            PcDrawRoundRect(g, mbdr, mx, my, mw, mh, S(18));
+            PcDrawRoundRect(g, mbdr, mx, my, mw, mh, S(20));
 
             g.DrawString(L"操作", -1, &fTitle,
                          Gdiplus::RectF(mx + S(20), my + S(12), mw - S(40), S(34)), &sfLeft, &priBrush);
@@ -1095,6 +1324,17 @@ void PadCommanderWindow::RenderLayered() {
                 L"刷新",
                 L"关闭"
             };
+
+            // Gliding Xbox-green selection capsule inside Actions Sheet
+            {
+                const float rx = mx + S(12);
+                const float rw = mw - S(24);
+                const float rh = rowH - S(6);
+                const float ry = my + S(54) + m_menuSelSpring.value * rowH;
+                Gdiplus::SolidBrush sb(PC_GREEN_XBOX);
+                PcFillRoundRect(g, sb, rx, ry, rw, rh, S(11));
+            }
+
             for (int i = 0; i < PA_COUNT; ++i) {
                 const float ry = my + S(54) + i * rowH;
                 const float rx = mx + S(12);
@@ -1103,14 +1343,12 @@ void PadCommanderWindow::RenderLayered() {
                 m_menuRects[i] = { static_cast<LONG>(rx), static_cast<LONG>(ry),
                                    static_cast<LONG>(rx + rw), static_cast<LONG>(ry + rh) };
                 const bool sel = (i == m_menuSel);
-                if (sel) {
-                    Gdiplus::SolidBrush sb(PC_GREEN_XBOX);
-                    PcFillRoundRect(g, sb, rx, ry, rw, rh, S(11));
-                }
                 g.DrawString(menuLabels[i], -1, &fMenu,
                              Gdiplus::RectF(rx + S(14), ry, rw - S(28), rh), &sfLeft,
                              sel ? &priBrush : &secBrush);
             }
+
+            g.Restore(ms);
         }
     }
 
@@ -1119,13 +1357,9 @@ void PadCommanderWindow::RenderLayered() {
     BLENDFUNCTION bf{};
     bf.BlendOp             = AC_SRC_OVER;
     bf.BlendFlags          = 0;
-    bf.SourceConstantAlpha = static_cast<BYTE>(std::max(0.0f, std::min(1.0f, m_fadeAlpha)) * 255.0f);
+    bf.SourceConstantAlpha = static_cast<BYTE>(alpha * 255.0f);
     bf.AlphaFormat         = AC_SRC_ALPHA;
 
-    UpdateLayeredWindow(m_hwnd, hScreen, nullptr, &szWnd, memDC, &ptSrc, 0, &bf, ULW_ALPHA);
-
-    SelectObject(memDC, oldBmp);
-    DeleteObject(hBmp);
-    DeleteDC(memDC);
+    UpdateLayeredWindow(m_hwnd, hScreen, nullptr, &szWnd, m_memDC, &ptSrc, 0, &bf, ULW_ALPHA);
     ReleaseDC(nullptr, hScreen);
 }

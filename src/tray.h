@@ -10,8 +10,11 @@ enum TrayMenuCmd : UINT {
     IDM_TRAY_STEAM_BP       = 40004,
     IDM_TRAY_SCREENSHOT     = 40005,
     IDM_TRAY_TOGGLE_REC     = 40006,
-    IDM_TRAY_AUTOSTART      = 40007,
-    IDM_TRAY_EXIT           = 40008,
+    IDM_TRAY_SLEEP          = 40007,
+    IDM_TRAY_HIBERNATE      = 40008,
+    IDM_TRAY_SHUTDOWN       = 40009,
+    IDM_TRAY_AUTOSTART      = 40010,
+    IDM_TRAY_EXIT           = 40011,
 };
 
 class TrayManager {

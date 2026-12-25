@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "spring.h"
 
 #include <cstdint>
 #include <functional>
@@ -16,8 +17,8 @@ struct PadCommanderCallbacks {
 
 // Native C++20 port of PadCommander (https://github.com/geekrhapsody/padcommander, MIT License)
 // Gamepad-first dual-pane file manager integrated directly into XboxShareCap.
-// Controls: Up/Down select, Left/Right switch pane, A open/launch, B parent/close,
-// X mark item, Y actions menu (Copy/Move/Recycle Bin/New Folder/Drives/Refresh), LB/RB page jump.
+// Features 120Hz iOS spring open/close, inertial list scrolling, gliding row selection,
+// zero-allocation persistent DIB backbuffer, and reliable foreground focus takeover.
 class PadCommanderWindow {
 public:
     PadCommanderWindow() = default;
@@ -27,8 +28,10 @@ public:
     void Destroy();
 
     void Show();
-    void Hide();
-    bool IsVisible() const { return m_visible; }
+    void Hide();          // Smooth iOS spring sheet dismiss
+    void HideImmediate(); // Instant hide (before game launch / suspend / exit)
+    bool IsVisible() const { return m_visible && !m_closing; }
+    bool IsWindowShown() const { return m_visible; }
 
     void HandleNav(OverlayNavKey key);
 
@@ -44,7 +47,7 @@ private:
         EntryKind    kind = EntryKind::File;
         std::wstring name;
         std::wstring fullPath;
-        std::wstring meta; // size or free space
+        std::wstring meta;
     };
 
     struct Pane {
@@ -80,6 +83,14 @@ private:
     int   Si(float logicalPx) const { return static_cast<int>(S(logicalPx) + 0.5f); }
 
     void PositionOnActiveMonitor();
+    void EnsureBackbuffer(int w, int h);
+    void ReleaseBackbuffer();
+    void EnsureCachedIcon(int pxSize);
+    void StartAnimTimer();
+    void OnAnimTick();
+    void FinishHide();
+    void SyncPaneSprings(bool snap);
+
     void LoadPaneRoot(Pane& pane, const std::wstring& selectPath = L"");
     void LoadPaneDir(Pane& pane, const std::wstring& dirPath, const std::wstring& selectName = L"");
     void EnsureVisible(Pane& pane);
@@ -98,8 +109,27 @@ private:
     UINT                  m_dpi         = 96;
     float                 m_scale       = 1.0f;
     bool                  m_visible     = false;
+    bool                  m_closing     = false;
+    bool                  m_animActive  = false;
     bool                  m_initialized = false;
-    float                 m_fadeAlpha   = 0.0f;
+
+    // Persistent reusable 32-bit ARGB backbuffer & icon cache
+    HDC                   m_memDC       = nullptr;
+    HBITMAP               m_hBmp        = nullptr;
+    HGDIOBJ               m_oldBmp      = nullptr;
+    int                   m_bufW        = 0;
+    int                   m_bufH        = 0;
+    void*                 m_iconBmp     = nullptr; // Gdiplus::Bitmap*
+    int                   m_iconPx      = 0;
+
+    // 120Hz iOS spring states
+    AnimClock             m_clock{};
+    Spring                m_openSpring{};
+    Spring                m_scrollSpring[2]{};
+    Spring                m_selSpring[2]{};
+    Spring                m_paneFocus[2]{};
+    Spring                m_menuSpring{};
+    Spring                m_menuSelSpring{};
 
     Pane                  m_panes[2]{};
     int                   m_activePane  = 0; // 0 = Left, 1 = Right

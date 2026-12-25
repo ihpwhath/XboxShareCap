@@ -15,12 +15,12 @@ SRCS     := src/main.cpp \
 OBJS     := $(SRCS:.cpp=.o)
 RES_OBJ  := res/app.res
 
-CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -Wno-cast-function-type \
+CXXFLAGS := -std=c++20 -O3 -flto=auto -Wall -Wextra -Wno-missing-field-initializers -Wno-cast-function-type \
             -finput-charset=UTF-8 -fexec-charset=UTF-8 \
             -DUNICODE -D_UNICODE -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 \
             -ffunction-sections -fdata-sections
 
-LDFLAGS  := -municode -mwindows -static -static-libgcc -static-libstdc++ \
+LDFLAGS  := -municode -mwindows -O3 -flto=auto -static -static-libgcc -static-libstdc++ \
             -Wl,--gc-sections -s
 
 LIBS     := -luser32 -lgdi32 -lgdiplus -ldwmapi -lshell32 -lole32 \
