@@ -172,8 +172,7 @@ void TrayManager::ShowContextMenu(bool isRecording, bool autoStartEnabled) {
     if (!menu) return;
 
     AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN_SETTINGS,  L"打开设置界面");
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_TOGGLE_OVERLAY, L"打开快捷浮层 (Xbox 键)");
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_FILE_BROWSER,   L"打开手柄文件管理器");
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_TOGGLE_OVERLAY, L"打开快捷浮层 / 文件管理 (Xbox 键)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_TRAY_SCREENSHOT,    L"立即截图 (PNG)");
     AppendMenuW(menu, MF_STRING, IDM_TRAY_TOGGLE_REC,    isRecording ? L"停止录屏 (MP4)" : L"开始录屏 (MP4)");

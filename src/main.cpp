@@ -5,7 +5,6 @@
 #include "tray.h"
 #include "ui_window.h"
 #include "overlay.h"
-#include "file_browser.h"
 #include "toast.h"
 #include "watchdog.h"
 
@@ -28,14 +27,13 @@ UINT            g_msgTaskbar     = 0;
 UINT            g_msgShowUi      = 0;
 bool            g_watchdogActive = false;
 
-AppConfig         g_cfg{};
-InputManager      g_input;
-CaptureEngine     g_capture;
-TrayManager       g_tray;
-SettingsWindow    g_ui;
-OverlayWindow     g_overlay;
-FileBrowserWindow g_browser;
-ToastWindow       g_toast;
+AppConfig       g_cfg{};
+InputManager    g_input;
+CaptureEngine   g_capture;
+TrayManager     g_tray;
+SettingsWindow  g_ui;
+OverlayWindow   g_overlay;
+ToastWindow     g_toast;
 
 // Share button state machine (deduplicated across GameInput / RawInput / XInput)
 bool      g_srcDown[3]     = {false, false, false};
@@ -194,8 +192,8 @@ void UpdateTimersForCurrentState() {
         KillTimer(g_hHostWnd, TIMER_XINPUT_POLL);
     }
 
-    // Fast controller navigation timer ONLY while overlay HUD or file browser is open
-    if (g_overlay.IsVisible() || g_browser.IsVisible()) {
+    // Fast controller navigation timer ONLY while overlay HUD is open
+    if (g_overlay.IsVisible()) {
         SetTimer(g_hHostWnd, TIMER_OVERLAY_POLL, 25, nullptr);
     } else {
         KillTimer(g_hHostWnd, TIMER_OVERLAY_POLL);
@@ -267,24 +265,15 @@ void TerminateForegroundGame(DWORD pid, const std::wstring& displayName) {
     RefreshUiAndTray();
 }
 
-void OpenFileBrowser() {
-    if (g_overlay.IsVisible()) g_overlay.Hide();
-    g_input.ResetOverlayNavState();
-    g_browser.Show(g_cfg.saveDir);
-    UpdateTimersForCurrentState();
-}
-
 void ToggleOverlay() {
-    if (g_browser.IsVisible()) {
-        g_browser.Hide();
-    } else if (g_overlay.IsVisible()) {
+    if (g_overlay.IsVisible()) {
         g_overlay.Hide();
     } else {
         g_input.ResetOverlayNavState();
         g_escWasDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
         g_overlay.SetForegroundTarget(CaptureForegroundTarget());
         g_overlay.SetRecordingState(g_capture.IsRecording(), g_capture.GetRecordingElapsedSeconds());
-        g_overlay.Show();
+        g_overlay.Show(g_cfg.saveDir);
     }
     UpdateTimersForCurrentState();
 }
@@ -327,7 +316,6 @@ void OpenSaveFolder() {
 
 void RequestCleanExit() {
     g_toast.Dismiss();
-    g_browser.Hide();
     g_overlay.Hide();
     g_capture.StopRecordingAndWait();
     PostQuitMessage(0);
@@ -422,7 +410,6 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_POWERBROADCAST:
             if (wParam == PBT_APMSUSPEND) {
                 g_toast.Dismiss();
-                g_browser.Hide();
                 g_overlay.Hide();
                 // Cleanly finalize active MP4 recording before system enters sleep/hibernate
                 if (g_capture.IsRecording()) {
@@ -534,19 +521,11 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 }
 
                 case TIMER_OVERLAY_POLL: {
-                    if (g_browser.IsVisible()) {
-                        OverlayNavKey nav = g_input.PollOverlayNav();
-                        if (nav != OVNAV_NONE) {
-                            g_browser.HandleNav(nav);
-                            UpdateTimersForCurrentState();
-                        }
-                        return 0;
-                    }
                     if (!g_overlay.IsVisible()) {
                         KillTimer(hwnd, TIMER_OVERLAY_POLL);
                         return 0;
                     }
-                    // Edge-triggered Esc key so confirmation mode steps back once before closing overlay
+                    // Edge-triggered Esc key steps back one level before closing overlay
                     const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
                     if (escDown && !g_escWasDown) {
                         g_escWasDown = true;
@@ -556,12 +535,10 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     }
                     g_escWasDown = escDown;
 
-                    switch (g_input.PollOverlayNav()) {
-                        case OVNAV_LEFT:  g_overlay.MoveSelection(-1); break;
-                        case OVNAV_RIGHT: g_overlay.MoveSelection(+1); break;
-                        case OVNAV_A:     g_overlay.ConfirmSelection(); break;
-                        case OVNAV_B:     g_overlay.HandleBack(); UpdateTimersForCurrentState(); break;
-                        default: break;
+                    OverlayNavKey nav = g_input.PollOverlayNav();
+                    if (nav != OVNAV_NONE) {
+                        g_overlay.HandleNav(nav);
+                        UpdateTimersForCurrentState();
                     }
                     return 0;
                 }
@@ -610,9 +587,6 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case IDM_TRAY_TOGGLE_OVERLAY:
                     ToggleOverlay();
                     return 0;
-                case IDM_TRAY_FILE_BROWSER:
-                    OpenFileBrowser();
-                    return 0;
                 case IDM_TRAY_SCREENSHOT:
                     TriggerScreenshot();
                     return 0;
@@ -639,7 +613,6 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_ENDSESSION:
             if (wParam) {
                 g_toast.Dismiss();
-                g_browser.Hide();
                 g_overlay.Hide();
                 g_capture.StopRecordingAndWait();
                 PostQuitMessage(0);
@@ -744,15 +717,9 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
         SetTimer(g_hHostWnd, TIMER_OVERLAY_SHOT, 90, nullptr);
     };
     ovCb.onToggleRecording = []() { ToggleRecording(); };
-    ovCb.onOpenFileBrowser = []() { OpenFileBrowser(); };
     ovCb.onOpenFolder      = []() { OpenSaveFolder(); };
     ovCb.onKillGame        = [](DWORD pid, const std::wstring& name) { TerminateForegroundGame(pid, name); };
-    ovCb.onExitApp         = []() { RequestCleanExit(); };
-    ovCb.onClosed          = []() { UpdateTimersForCurrentState(); };
-    g_overlay.Create(g_hInst, std::move(ovCb));
-
-    FileBrowserCallbacks fbCb{};
-    fbCb.onLaunched = [](const std::wstring& name, const std::wstring& /*path*/, bool isExe, bool ok) {
+    ovCb.onLaunched        = [](const std::wstring& name, const std::wstring& /*path*/, bool isExe, bool ok) {
         if (ok) {
             g_lastEvent = (isExe ? L"已启动：" : L"已打开：") + name;
             if (g_cfg.showNotifications) {
@@ -766,9 +733,9 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
         }
         RefreshUiAndTray();
     };
-    fbCb.onClosed = []() { UpdateTimersForCurrentState(); };
-    g_browser.Create(g_hInst, std::move(fbCb));
-
+    ovCb.onExitApp         = []() { RequestCleanExit(); };
+    ovCb.onClosed          = []() { UpdateTimersForCurrentState(); };
+    g_overlay.Create(g_hInst, std::move(ovCb));
     g_toast.Create(g_hInst);
 
     if (recoveredFromCrash) {
@@ -792,7 +759,6 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
 
     // Clean teardown
     g_toast.Destroy();
-    g_browser.Destroy();
     g_overlay.Destroy();
     g_capture.StopRecordingAndWait();
     g_ui.Destroy();

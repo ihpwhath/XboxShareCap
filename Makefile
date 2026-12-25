@@ -9,7 +9,6 @@ SRCS     := src/main.cpp \
             src/tray.cpp \
             src/ui_window.cpp \
             src/overlay.cpp \
-            src/file_browser.cpp \
             src/toast.cpp \
             src/watchdog.cpp
 
