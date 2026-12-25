@@ -1074,7 +1074,7 @@ void PadCommanderWindow::RenderLayered() {
 
             const float mw   = S(320);
             const float rowH = S(46);
-            const float mh   = S(58) + rowH * PA_COUNT + S(14);
+            const float mh   = S(58) + rowH * static_cast<float>(PA_COUNT) + S(14);
             const float mx   = px + (pw - mw) * 0.5f;
             const float my   = py + (ph - mh) * 0.5f;
 
