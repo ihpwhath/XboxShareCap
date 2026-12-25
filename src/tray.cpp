@@ -17,57 +17,68 @@ HICON TrayManager::CreateVectorTrayIcon(bool recording, int size) {
     Gdiplus::Bitmap bmp(size, size, PixelFormat32bppARGB);
     Gdiplus::Graphics g(&bmp);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
     g.Clear(Gdiplus::Color(0, 0, 0, 0));
 
-    const float s = static_cast<float>(size);
-    const float pad = s * 0.06f;
-    const float d = s - pad * 2.0f;
+    const float s   = static_cast<float>(size);
+    const float pad = s * 0.05f;
+    const float d   = s - pad * 2.0f;
+    const float cx  = pad + d * 0.5f;
+    const float cy  = pad + d * 0.5f;
+    const float r   = d * 0.5f;
 
-    // Rounded squircle background
-    const float r = d * 0.28f;
-    Gdiplus::GraphicsPath bg;
-    bg.AddArc(pad, pad, r * 2, r * 2, 180, 90);
-    bg.AddArc(pad + d - r * 2, pad, r * 2, r * 2, 270, 90);
-    bg.AddArc(pad + d - r * 2, pad + d - r * 2, r * 2, r * 2, 0, 90);
-    bg.AddArc(pad, pad + d - r * 2, r * 2, r * 2, 90, 90);
-    bg.CloseFigure();
+    // Circular glossy orb (Xbox emerald when idle, crimson when recording)
+    Gdiplus::GraphicsPath circle;
+    circle.AddEllipse(pad, pad, d, d);
 
-    Gdiplus::Color cTop = recording ? Gdiplus::Color(255, 239, 68, 68) : Gdiplus::Color(255, 34, 197, 94);
-    Gdiplus::Color cBot = recording ? Gdiplus::Color(255, 185, 28, 28) : Gdiplus::Color(255, 16, 124, 16);
+    Gdiplus::Color cTop = recording ? Gdiplus::Color(255, 248, 86, 86) : Gdiplus::Color(255, 44, 224, 107);
+    Gdiplus::Color cBot = recording ? Gdiplus::Color(255, 175, 24, 24) : Gdiplus::Color(255, 13, 108, 19);
     Gdiplus::LinearGradientBrush bgBrush(
-        Gdiplus::PointF(0, pad), Gdiplus::PointF(0, pad + d), cTop, cBot);
-    g.FillPath(&bgBrush, &bg);
+        Gdiplus::PointF(pad, pad), Gdiplus::PointF(pad + d, pad + d), cTop, cBot);
+    g.FillPath(&bgBrush, &circle);
+
+    // Subtle top-left dome sheen clipped to sphere
+    g.SetClip(&circle);
+    {
+        Gdiplus::SolidBrush sheen(Gdiplus::Color(48, 255, 255, 255));
+        g.FillEllipse(&sheen, pad + d * 0.08f, pad - d * 0.08f, d * 0.62f, d * 0.44f);
+    }
 
     if (recording) {
-        // White pulsing-style inner record dot
+        // White inner record dot inside crimson sphere
         Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
-        float dot = s * 0.36f;
-        g.FillEllipse(&white, (s - dot) * 0.5f, (s - dot) * 0.5f, dot, dot);
+        float dot = d * 0.38f;
+        g.FillEllipse(&white, cx - dot * 0.5f, cy - dot * 0.5f, dot, dot);
     } else {
-        // Crisp Xbox Share-button style upload arrow + tray bracket
-        Gdiplus::Pen pen(Gdiplus::Color(255, 255, 255, 255), std::max(1.8f, s * 0.095f));
+        // Two symmetric curved white X arcs wrapping the green sphere
+        Gdiplus::GraphicsPath innerClip;
+        float rim = d * 0.03f;
+        innerClip.AddEllipse(pad + rim, pad + rim, d - rim * 2.0f, d - rim * 2.0f);
+        g.SetClip(&innerClip);
+
+        Gdiplus::Pen pen(Gdiplus::Color(252, 255, 255, 255), std::max(2.0f, d * 0.145f));
         pen.SetStartCap(Gdiplus::LineCapRound);
         pen.SetEndCap(Gdiplus::LineCapRound);
-        pen.SetLineJoin(Gdiplus::LineJoinRound);
 
-        // Vertical arrow shaft
-        g.DrawLine(&pen, s * 0.50f, s * 0.62f, s * 0.50f, s * 0.27f);
-        // Arrow head
-        Gdiplus::PointF head[3] = {
-            { s * 0.33f, s * 0.43f },
-            { s * 0.50f, s * 0.25f },
-            { s * 0.67f, s * 0.43f }
-        };
-        g.DrawLines(&pen, head, 3);
-        // Bottom tray U-bracket
-        Gdiplus::PointF tray[4] = {
-            { s * 0.26f, s * 0.62f },
-            { s * 0.26f, s * 0.74f },
-            { s * 0.74f, s * 0.74f },
-            { s * 0.74f, s * 0.62f }
-        };
-        g.DrawLines(&pen, tray, 4);
+        // Top-left to bottom-right sweeping arc
+        g.DrawBezier(&pen,
+                     cx - r * 0.66f, cy - r * 0.78f,
+                     cx - r * 0.10f, cy - r * 0.42f,
+                     cx + r * 0.36f, cy + r * 0.06f,
+                     cx + r * 0.78f, cy + r * 0.72f);
+        // Top-right to bottom-left sweeping arc
+        g.DrawBezier(&pen,
+                     cx + r * 0.66f, cy - r * 0.78f,
+                     cx + r * 0.10f, cy - r * 0.42f,
+                     cx - r * 0.36f, cy + r * 0.06f,
+                     cx - r * 0.78f, cy + r * 0.72f);
     }
+    g.ResetClip();
+
+    // Subtle crisp edge ring
+    Gdiplus::Pen rimPen(recording ? Gdiplus::Color(110, 120, 14, 14) : Gdiplus::Color(110, 8, 72, 12),
+                        std::max(1.0f, d * 0.03f));
+    g.DrawEllipse(&rimPen, pad, pad, d, d);
 
     HICON hIcon = nullptr;
     bmp.GetHICON(&hIcon);
@@ -76,7 +87,13 @@ HICON TrayManager::CreateVectorTrayIcon(bool recording, int size) {
 
 bool TrayManager::Initialize(HWND hwnd) {
     m_hwnd = hwnd;
-    if (!m_iconNormal) m_iconNormal = CreateVectorTrayIcon(false, 32);
+    if (!m_iconNormal) {
+        int sm = GetSystemMetrics(SM_CXSMICON);
+        if (sm < 16) sm = 32;
+        m_iconNormal = static_cast<HICON>(LoadImageW(
+            GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), IMAGE_ICON, sm, sm, LR_DEFAULTCOLOR));
+        if (!m_iconNormal) m_iconNormal = CreateVectorTrayIcon(false, 32);
+    }
     if (!m_iconRec)    m_iconRec    = CreateVectorTrayIcon(true, 32);
 
     NOTIFYICONDATAW nid{};

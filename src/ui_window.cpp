@@ -161,32 +161,42 @@ void DrawControllerVectorIcon(Gdiplus::Graphics& g, float cx, float cy, float si
     g.FillEllipse(&shareDot, cx - sr, y + h * 0.46f - sr, sr * 2, sr * 2);
 }
 
-// Draw crisp Share upload icon inside header badge
+// Draw circular glossy Xbox-style green orb emblem in header
 void DrawShareBadgeIcon(Gdiplus::Graphics& g, float x, float y, float s) {
-    Gdiplus::LinearGradientBrush bg(
-        Gdiplus::PointF(x, y), Gdiplus::PointF(x, y + s),
-        COL_GREEN, COL_GREEN_DARK);
-    FillRoundRect(g, bg, x, y, s, s, s * 0.28f);
+    const float cx = x + s * 0.5f;
+    const float cy = y + s * 0.5f;
+    const float r  = s * 0.5f;
 
-    Gdiplus::Pen pen(Gdiplus::Color(255, 255, 255, 255), std::max(1.6f, s * 0.085f));
+    Gdiplus::GraphicsPath circle;
+    circle.AddEllipse(x, y, s, s);
+    Gdiplus::LinearGradientBrush bg(
+        Gdiplus::PointF(x, y), Gdiplus::PointF(x + s, y + s),
+        Gdiplus::Color(255, 44, 224, 107), Gdiplus::Color(255, 13, 108, 19));
+    g.FillPath(&bg, &circle);
+
+    g.SetClip(&circle);
+    Gdiplus::SolidBrush sheen(Gdiplus::Color(46, 255, 255, 255));
+    g.FillEllipse(&sheen, x + s * 0.08f, y - s * 0.08f, s * 0.62f, s * 0.44f);
+
+    Gdiplus::GraphicsPath innerClip;
+    float rim = s * 0.03f;
+    innerClip.AddEllipse(x + rim, y + rim, s - rim * 2.0f, s - rim * 2.0f);
+    g.SetClip(&innerClip);
+
+    Gdiplus::Pen pen(Gdiplus::Color(252, 255, 255, 255), std::max(1.8f, s * 0.145f));
     pen.SetStartCap(Gdiplus::LineCapRound);
     pen.SetEndCap(Gdiplus::LineCapRound);
-    pen.SetLineJoin(Gdiplus::LineJoinRound);
-
-    g.DrawLine(&pen, x + s * 0.50f, y + s * 0.62f, x + s * 0.50f, y + s * 0.26f);
-    Gdiplus::PointF head[3] = {
-        { x + s * 0.34f, y + s * 0.41f },
-        { x + s * 0.50f, y + s * 0.25f },
-        { x + s * 0.66f, y + s * 0.41f },
-    };
-    g.DrawLines(&pen, head, 3);
-    Gdiplus::PointF tray[4] = {
-        { x + s * 0.27f, y + s * 0.62f },
-        { x + s * 0.27f, y + s * 0.74f },
-        { x + s * 0.73f, y + s * 0.74f },
-        { x + s * 0.73f, y + s * 0.62f },
-    };
-    g.DrawLines(&pen, tray, 4);
+    g.DrawBezier(&pen,
+                 cx - r * 0.66f, cy - r * 0.78f,
+                 cx - r * 0.10f, cy - r * 0.42f,
+                 cx + r * 0.36f, cy + r * 0.06f,
+                 cx + r * 0.78f, cy + r * 0.72f);
+    g.DrawBezier(&pen,
+                 cx + r * 0.66f, cy - r * 0.78f,
+                 cx + r * 0.10f, cy - r * 0.42f,
+                 cx - r * 0.36f, cy + r * 0.06f,
+                 cx - r * 0.78f, cy + r * 0.72f);
+    g.ResetClip();
 }
 
 // Draw pill badge and return its total width
@@ -259,8 +269,12 @@ bool SettingsWindow::Create(HINSTANCE hInst, HWND /*ownerOrParent*/, HICON appIc
     wc.style         = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc   = WndProcStatic;
     wc.hInstance     = hInst;
-    wc.hIcon         = appIcon;
-    wc.hIconSm       = appIcon;
+    HICON resBig = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+                                                 GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    HICON resSm  = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+                                                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    wc.hIcon         = resBig ? resBig : appIcon;
+    wc.hIconSm       = resSm  ? resSm  : appIcon;
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
     wc.lpszClassName = SETTINGS_WND_CLASS;

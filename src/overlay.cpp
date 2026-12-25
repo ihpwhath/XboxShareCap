@@ -169,19 +169,41 @@ void DrawTileExitIcon(Gdiplus::Graphics& g, float cx, float cy, float s, const G
 }
 
 void DrawMiniXboxBadge(Gdiplus::Graphics& g, float x, float y, float s, bool recording) {
-    Gdiplus::LinearGradientBrush bg(
-        Gdiplus::PointF(x, y), Gdiplus::PointF(x, y + s),
-        recording ? OV_RED : OV_GREEN,
-        recording ? Gdiplus::Color(255, 185, 28, 28) : OV_GREEN_DARK);
-    OvFillRoundRect(g, bg, x, y, s, s, s * 0.32f);
+    const float cx = x + s * 0.5f;
+    const float cy = y + s * 0.5f;
+    const float r  = s * 0.5f;
 
-    Gdiplus::Pen p(Gdiplus::Color(255, 255, 255, 255), std::max(1.5f, s * 0.095f));
+    Gdiplus::GraphicsPath circle;
+    circle.AddEllipse(x, y, s, s);
+    Gdiplus::LinearGradientBrush bg(
+        Gdiplus::PointF(x, y), Gdiplus::PointF(x + s, y + s),
+        recording ? Gdiplus::Color(255, 248, 86, 86) : Gdiplus::Color(255, 44, 224, 107),
+        recording ? Gdiplus::Color(255, 175, 24, 24) : Gdiplus::Color(255, 13, 108, 19));
+    g.FillPath(&bg, &circle);
+
+    g.SetClip(&circle);
+    Gdiplus::SolidBrush sheen(Gdiplus::Color(46, 255, 255, 255));
+    g.FillEllipse(&sheen, x + s * 0.08f, y - s * 0.08f, s * 0.62f, s * 0.44f);
+
+    Gdiplus::GraphicsPath innerClip;
+    float rim = s * 0.03f;
+    innerClip.AddEllipse(x + rim, y + rim, s - rim * 2.0f, s - rim * 2.0f);
+    g.SetClip(&innerClip);
+
+    Gdiplus::Pen p(Gdiplus::Color(252, 255, 255, 255), std::max(1.6f, s * 0.145f));
     p.SetStartCap(Gdiplus::LineCapRound);
     p.SetEndCap(Gdiplus::LineCapRound);
-    // Crisp X mark inside Xbox Home badge
-    float pad = s * 0.27f;
-    g.DrawLine(&p, x + pad, y + pad, x + s - pad, y + s - pad);
-    g.DrawLine(&p, x + s - pad, y + pad, x + pad, y + s - pad);
+    g.DrawBezier(&p,
+                 cx - r * 0.66f, cy - r * 0.78f,
+                 cx - r * 0.10f, cy - r * 0.42f,
+                 cx + r * 0.36f, cy + r * 0.06f,
+                 cx + r * 0.78f, cy + r * 0.72f);
+    g.DrawBezier(&p,
+                 cx + r * 0.66f, cy - r * 0.78f,
+                 cx + r * 0.10f, cy - r * 0.42f,
+                 cx - r * 0.36f, cy + r * 0.06f,
+                 cx - r * 0.78f, cy + r * 0.72f);
+    g.ResetClip();
 }
 
 void DrawAlertBadge(Gdiplus::Graphics& g, float x, float y, float s, bool dangerRed) {
