@@ -1,32 +1,17 @@
 #include "config.h"
 
 #include <shlobj.h>
-#include <shlwapi.h>
+#include <algorithm>
 
-namespace Config {
+namespace {
 
-static constexpr wchar_t RUN_KEY[]       = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-static constexpr wchar_t RUN_VAL_NAME[]  = L"XboxShareCap";
-static constexpr wchar_t INI_SECTION[]   = L"Settings";
+constexpr wchar_t RUN_REG_SUBKEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t RUN_REG_VALUE[]  = L"XboxShareCap";
 
-std::wstring GetDefaultPicturesDir() {
-    PWSTR path = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &path)) && path) {
-        std::wstring result(path);
-        CoTaskMemFree(path);
-        return result;
-    }
-    wchar_t profile[MAX_PATH]{};
-    if (GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH) > 0) {
-        return std::wstring(profile) + L"\\Pictures";
-    }
-    return GetExeDir();
-}
-
-static bool IsDirectoryWritable(const std::wstring& dir) {
-    std::wstring probe = dir + L"\\.xboxsharecap_write_test.tmp";
-    HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+bool IsDirectoryWritable(const std::wstring& dir) {
+    std::wstring probe = dir + L"\\.__xboxsharecap_probe.tmp";
+    HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
         CloseHandle(h);
         return true;
@@ -34,99 +19,99 @@ static bool IsDirectoryWritable(const std::wstring& dir) {
     return false;
 }
 
-std::wstring GetConfigFilePath() {
-    // Portable-first: keep XboxShareCap.ini next to the .exe if writable
-    std::wstring exeDir = GetExeDir();
-    std::wstring localIni = exeDir + L"\\XboxShareCap.ini";
-    if (GetFileAttributesW(localIni.c_str()) != INVALID_FILE_ATTRIBUTES || IsDirectoryWritable(exeDir)) {
-        return localIni;
+std::wstring GetAppDataDir() {
+    PWSTR path = nullptr;
+    std::wstring dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &path)) && path) {
+        dir = std::wstring(path) + L"\\XboxShareCap";
+        CoTaskMemFree(path);
+    } else {
+        dir = GetExeDir();
     }
-    // Fallback to %APPDATA%\XboxShareCap\XboxShareCap.ini (e.g. if placed in Program Files)
-    PWSTR appData = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appData)) && appData) {
-        std::wstring dir = std::wstring(appData) + L"\\XboxShareCap";
-        CoTaskMemFree(appData);
-        EnsureDirectoryExists(dir);
-        return dir + L"\\XboxShareCap.ini";
-    }
-    return localIni;
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    return dir;
 }
 
-bool EnsureDirectoryExists(const std::wstring& dir) {
-    if (dir.empty()) return false;
-    int r = SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-    return (r == ERROR_SUCCESS || r == ERROR_ALREADY_EXISTS || r == ERROR_FILE_EXISTS);
+} // namespace
+
+namespace Config {
+
+std::wstring GetConfigFilePath() {
+    std::wstring exeDir = GetExeDir();
+    std::wstring portableIni = exeDir + L"\\XboxShareCap.ini";
+    if (GetFileAttributesW(portableIni.c_str()) != INVALID_FILE_ATTRIBUTES || IsDirectoryWritable(exeDir)) {
+        return portableIni;
+    }
+    return GetAppDataDir() + L"\\XboxShareCap.ini";
 }
 
 bool IsAutoStartEnabled() {
     HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_REG_SUBKEY, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
         return false;
     }
+    wchar_t val[MAX_PATH * 4]{};
+    DWORD cb = sizeof(val);
     DWORD type = 0;
-    DWORD cb = 0;
-    LONG rc = RegQueryValueExW(hKey, RUN_VAL_NAME, nullptr, &type, nullptr, &cb);
+    bool ok = (RegQueryValueExW(hKey, RUN_REG_VALUE, nullptr, &type,
+                                reinterpret_cast<LPBYTE>(val), &cb) == ERROR_SUCCESS &&
+               (type == REG_SZ || type == REG_EXPAND_SZ) && val[0] != L'\0');
     RegCloseKey(hKey);
-    return (rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && cb > sizeof(wchar_t));
+    return ok;
 }
 
 bool SetAutoStartEnabled(bool enable) {
     HKEY hKey = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, nullptr, 0,
-                        KEY_SET_VALUE | KEY_QUERY_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, RUN_REG_SUBKEY, 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
         return false;
     }
-    LONG rc = ERROR_SUCCESS;
+
+    LONG status = ERROR_SUCCESS;
     if (enable) {
         std::wstring cmd = L"\"" + GetExePath() + L"\" --minimized";
-        DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
-        rc = RegSetValueExW(hKey, RUN_VAL_NAME, 0, REG_SZ,
-                            reinterpret_cast<const BYTE*>(cmd.c_str()), bytes);
+        status = RegSetValueExW(hKey, RUN_REG_VALUE, 0, REG_SZ,
+                                reinterpret_cast<const BYTE*>(cmd.c_str()),
+                                static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
     } else {
-        rc = RegDeleteValueW(hKey, RUN_VAL_NAME);
-        if (rc == ERROR_FILE_NOT_FOUND) rc = ERROR_SUCCESS;
+        status = RegDeleteValueW(hKey, RUN_REG_VALUE);
+        if (status == ERROR_FILE_NOT_FOUND) status = ERROR_SUCCESS;
     }
+
     RegCloseKey(hKey);
-    return (rc == ERROR_SUCCESS);
+    return status == ERROR_SUCCESS;
 }
 
 AppConfig Load() {
-    AppConfig cfg;
-    cfg.saveDir = GetDefaultPicturesDir();
-
+    AppConfig cfg{};
     std::wstring ini = GetConfigFilePath();
-    wchar_t dirBuf[MAX_PATH * 2]{};
-    DWORD n = GetPrivateProfileStringW(INI_SECTION, L"SaveDir", cfg.saveDir.c_str(),
-                                       dirBuf, static_cast<DWORD>(std::size(dirBuf)), ini.c_str());
-    if (n > 0) {
-        cfg.saveDir.assign(dirBuf, n);
-    }
 
-    cfg.enableLongPressRec = GetPrivateProfileIntW(INI_SECTION, L"EnableLongPressRec", 1, ini.c_str()) != 0;
-    cfg.recordSystemAudio  = GetPrivateProfileIntW(INI_SECTION, L"RecordSystemAudio",  1, ini.c_str()) != 0;
-    cfg.showNotifications  = GetPrivateProfileIntW(INI_SECTION, L"ShowNotifications",  1, ini.c_str()) != 0;
-    cfg.recordFps          = GetPrivateProfileIntW(INI_SECTION, L"RecordFps",         30, ini.c_str());
-    if (cfg.recordFps != 30 && cfg.recordFps != 60) cfg.recordFps = 30;
-    cfg.longPressMs        = GetPrivateProfileIntW(INI_SECTION, L"LongPressMs",      600, ini.c_str());
-    if (cfg.longPressMs < 250 || cfg.longPressMs > 3000) cfg.longPressMs = 600;
-    cfg.fallbackMode       = GetPrivateProfileIntW(INI_SECTION, L"FallbackMode",       0, ini.c_str());
-    if (cfg.fallbackMode < 0 || cfg.fallbackMode > FALLBACK_GUIDE) cfg.fallbackMode = FALLBACK_NONE;
+    cfg.enableLongPressRec = GetPrivateProfileIntW(L"General", L"EnableLongPressRec", 1, ini.c_str()) != 0;
+    cfg.showNotifications  = GetPrivateProfileIntW(L"General", L"ShowNotifications", 1, ini.c_str()) != 0;
+    cfg.longPressMs        = std::clamp<int>(
+        static_cast<int>(GetPrivateProfileIntW(L"General", L"LongPressMs", 600, ini.c_str())), 300, 2000);
+    cfg.fallbackMode       = std::clamp<int>(
+        static_cast<int>(GetPrivateProfileIntW(L"General", L"FallbackMode", FALLBACK_NONE, ini.c_str())),
+        FALLBACK_NONE, FALLBACK_GUIDE);
 
-    // Authoritative auto-start state comes from the Windows Run registry key (default OFF)
+    // Registry is the source of truth for AutoStart (default OFF)
     cfg.autoStart = IsAutoStartEnabled();
     return cfg;
 }
 
 bool Save(const AppConfig& cfg) {
     std::wstring ini = GetConfigFilePath();
-    WritePrivateProfileStringW(INI_SECTION, L"SaveDir",            cfg.saveDir.c_str(), ini.c_str());
-    WritePrivateProfileStringW(INI_SECTION, L"EnableLongPressRec", cfg.enableLongPressRec ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(INI_SECTION, L"RecordSystemAudio",  cfg.recordSystemAudio  ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(INI_SECTION, L"ShowNotifications",  cfg.showNotifications  ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(INI_SECTION, L"RecordFps",          std::to_wstring(cfg.recordFps).c_str(), ini.c_str());
-    WritePrivateProfileStringW(INI_SECTION, L"LongPressMs",        std::to_wstring(cfg.longPressMs).c_str(), ini.c_str());
-    WritePrivateProfileStringW(INI_SECTION, L"FallbackMode",       std::to_wstring(cfg.fallbackMode).c_str(), ini.c_str());
-    return SetAutoStartEnabled(cfg.autoStart);
+
+    WritePrivateProfileStringW(L"General", L"EnableLongPressRec", cfg.enableLongPressRec ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"General", L"ShowNotifications",  cfg.showNotifications  ? L"1" : L"0", ini.c_str());
+
+    std::wstring lpStr = std::to_wstring(cfg.longPressMs);
+    std::wstring fbStr = std::to_wstring(cfg.fallbackMode);
+    WritePrivateProfileStringW(L"General", L"LongPressMs",  lpStr.c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"General", L"FallbackMode", fbStr.c_str(), ini.c_str());
+
+    SetAutoStartEnabled(cfg.autoStart);
+    return true;
 }
 
 } // namespace Config

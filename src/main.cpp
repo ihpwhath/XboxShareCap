@@ -1,10 +1,10 @@
 #include "common.h"
 #include "config.h"
 #include "input_manager.h"
-#include "capture.h"
 #include "tray.h"
 #include "ui_window.h"
 #include "overlay.h"
+#include "pad_commander.h"
 #include "toast.h"
 #include "watchdog.h"
 
@@ -15,25 +15,31 @@
 #include <initguid.h>
 #include <hidclass.h>
 
+#include <atomic>
 #include <cstring>
 #include <string>
+#include <thread>
 
 namespace {
 
-HINSTANCE       g_hInst          = nullptr;
-HWND            g_hHostWnd       = nullptr;
-HDEVNOTIFY      g_hDevNotify     = nullptr;
-UINT            g_msgTaskbar     = 0;
-UINT            g_msgShowUi      = 0;
-bool            g_watchdogActive = false;
+constexpr UINT WM_APP_HOTKEY_DONE = WM_APP + 10;
 
-AppConfig       g_cfg{};
-InputManager    g_input;
-CaptureEngine   g_capture;
-TrayManager     g_tray;
-SettingsWindow  g_ui;
-OverlayWindow   g_overlay;
-ToastWindow     g_toast;
+HINSTANCE          g_hInst          = nullptr;
+HWND               g_hHostWnd       = nullptr;
+HDEVNOTIFY         g_hDevNotify     = nullptr;
+UINT               g_msgTaskbar     = 0;
+UINT               g_msgShowUi      = 0;
+bool               g_watchdogActive = false;
+
+AppConfig          g_cfg{};
+InputManager       g_input;
+TrayManager        g_tray;
+SettingsWindow     g_ui;
+OverlayWindow      g_overlay;
+PadCommanderWindow g_commander;
+ToastWindow        g_toast;
+
+std::atomic<bool>  g_hotkeyBusy{false};
 
 // Share button state machine (deduplicated across GameInput / RawInput / XInput)
 bool      g_srcDown[3]     = {false, false, false};
@@ -41,18 +47,14 @@ bool      g_shareHeld      = false;
 bool      g_longPressFired = false;
 ULONGLONG g_lastReleaseMs  = 0;
 
-// Xbox Guide (Home) button state machine for Game Bar-style overlay
+// Xbox Guide (Home) button state machine for floating overlay
 bool      g_guideSrcDown[3]   = {false, false, false};
 bool      g_guideHeld         = false;
 ULONGLONG g_lastGuideToggleMs = 0;
 bool      g_escWasDown        = false;
 
-std::wstring g_lastEvent = L"短按分享键截图 · 长按录屏 · 按 Xbox 键打开快捷浮层";
-
 LONG WINAPI WorkerUnhandledExceptionFilter(EXCEPTION_POINTERS* /*ep*/) {
-    // Signal recorder to stop if running, then exit immediately with non-zero code
-    // so the Watchdog guardian relaunches cleanly without blocking on a crash dialog.
-    g_capture.StopRecording();
+    // Exit immediately with non-zero code so Watchdog relaunches cleanly without blocking on a crash dialog.
     TerminateProcess(GetCurrentProcess(), 0xE0000001u);
     return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -126,25 +128,18 @@ ForegroundTargetInfo CaptureForegroundTarget() {
     ForegroundTargetInfo info{};
     HWND fg = GetForegroundWindow();
     if (!fg || IsProtectedShellWindow(fg)) {
-        info.blockedReason = L"当前前台为系统桌面或任务栏，已保护防误杀";
         return info;
     }
 
     DWORD pid = 0;
     GetWindowThreadProcessId(fg, &pid);
-    if (pid == 0) {
-        info.blockedReason = L"未能识别当前前台窗口所属进程";
-        return info;
-    }
-    if (pid == GetCurrentProcessId()) {
-        info.blockedReason = L"当前前台是本程序自身，请先切回游戏窗口";
+    if (pid == 0 || pid == GetCurrentProcessId()) {
         return info;
     }
 
     std::wstring exe = QueryProcessExeName(pid);
 
-    // For UWP / Microsoft Store games hosted inside ApplicationFrameHost.exe,
-    // resolve the real child CoreWindow process PID so we terminate the game itself.
+    // Resolve real child process PID for UWP / Microsoft Store games hosted in ApplicationFrameHost.exe
     if (_wcsicmp(exe.c_str(), L"ApplicationFrameHost.exe") == 0) {
         struct UwpSearch { DWORD hostPid; DWORD realPid; } ctx{pid, 0};
         EnumChildWindows(fg, [](HWND child, LPARAM lp) -> BOOL {
@@ -165,7 +160,6 @@ ForegroundTargetInfo CaptureForegroundTarget() {
     }
 
     if (IsProtectedSystemProcess(exe)) {
-        info.blockedReason = L"当前前台为系统关键进程 (" + exe + L")，已保护防误杀";
         return info;
     }
 
@@ -179,12 +173,113 @@ ForegroundTargetInfo CaptureForegroundTarget() {
     return info;
 }
 
+// Sends Alt + vkKey (VK_F1 for NVIDIA screenshot, VK_F9 for NVIDIA recording) using
+// both virtual-key and hardware scan codes with physical dwell timing so NVIDIA App /
+// GeForce Experience reliably catches the hotkey inside fullscreen games.
+void SendNvidiaHotkey(WORD vkKey) {
+    bool expected = false;
+    if (!g_hotkeyBusy.compare_exchange_strong(expected, true)) {
+        return;
+    }
+
+    HWND notifyWnd = g_hHostWnd;
+    std::thread([vkKey, notifyWnd]() {
+        auto makeKey = [](WORD vk, bool keyUp) -> INPUT {
+            INPUT in{};
+            in.type       = INPUT_KEYBOARD;
+            in.ki.wVk     = vk;
+            in.ki.wScan   = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+            in.ki.dwFlags = keyUp ? KEYEVENTF_KEYUP : 0;
+            return in;
+        };
+
+        INPUT altDown = makeKey(VK_LMENU, false);
+        INPUT keyDown = makeKey(vkKey,    false);
+        INPUT keyUp   = makeKey(vkKey,    true);
+        INPUT altUp   = makeKey(VK_LMENU, true);
+
+        SendInput(1, &altDown, sizeof(INPUT));
+        Sleep(22);
+        SendInput(1, &keyDown, sizeof(INPUT));
+        Sleep(38);
+        SendInput(1, &keyUp,   sizeof(INPUT));
+        Sleep(22);
+        SendInput(1, &altUp,   sizeof(INPUT));
+
+        // Delay screenshot toast slightly so it never appears inside the captured frame
+        Sleep(vkKey == VK_F1 ? 180 : 30);
+
+        g_hotkeyBusy.store(false);
+        if (notifyWnd && IsWindow(notifyWnd)) {
+            PostMessageW(notifyWnd, WM_APP_HOTKEY_DONE, static_cast<WPARAM>(vkKey), 0);
+        }
+    }).detach();
+}
+
+void TriggerNvidiaScreenshot() {
+    SendNvidiaHotkey(VK_F1);
+}
+
+void TriggerNvidiaRecord() {
+    SendNvidiaHotkey(VK_F9);
+}
+
+std::wstring QueryRegistryString(HKEY root, const wchar_t* subkey, const wchar_t* valueName) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return L"";
+    }
+    wchar_t buf[MAX_PATH * 4]{};
+    DWORD cb = sizeof(buf);
+    DWORD type = 0;
+    std::wstring out;
+    if (RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<BYTE*>(buf), &cb) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        out = buf;
+    }
+    RegCloseKey(hKey);
+    return out;
+}
+
+void LaunchSteamBigPicture() {
+    // Primary: Steam protocol handler (works immediately whether Steam is running or minimized)
+    HINSTANCE res = ShellExecuteW(
+        nullptr, L"open", L"steam://open/bigpicture", nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(res) > 32) {
+        if (g_cfg.showNotifications) {
+            g_toast.Show(ToastKind::Success, L"Steam 大屏幕");
+        }
+        return;
+    }
+
+    // Fallback: locate steam.exe from Registry and start directly with -bigpicture
+    std::wstring steamExe = QueryRegistryString(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamExe");
+    if (steamExe.empty()) {
+        std::wstring installDir = QueryRegistryString(
+            HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Valve\\Steam", L"InstallPath");
+        if (!installDir.empty()) {
+            steamExe = installDir + L"\\steam.exe";
+        }
+    }
+    if (steamExe.empty()) {
+        steamExe = L"C:\\Program Files (x86)\\Steam\\steam.exe";
+    }
+
+    HINSTANCE fbRes = ShellExecuteW(
+        nullptr, L"open", steamExe.c_str(), L"-bigpicture", nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(fbRes) > 32) {
+        if (g_cfg.showNotifications) {
+            g_toast.Show(ToastKind::Success, L"Steam 大屏幕");
+        }
+    } else if (g_cfg.showNotifications) {
+        g_toast.Show(ToastKind::Error, L"未找到 Steam");
+    }
+}
+
 void UpdateTimersForCurrentState() {
     if (!g_hHostWnd) return;
 
-    // Poll XInput only if:
-    // 1) User selected an XInput Share fallback mode, OR
-    // 2) GameInput is unavailable (needed to catch Xbox Guide over USB/Adapter via ordinal 100)
+    // Poll XInput only if user enabled a Share fallback mode OR GameInput is unavailable
     const bool needGuideBackup = (!g_input.IsGameInputActive() && g_cfg.fallbackMode != FALLBACK_GUIDE);
     if (g_cfg.fallbackMode != FALLBACK_NONE || needGuideBackup) {
         SetTimer(g_hHostWnd, TIMER_XINPUT_POLL, 35, nullptr);
@@ -192,15 +287,15 @@ void UpdateTimersForCurrentState() {
         KillTimer(g_hHostWnd, TIMER_XINPUT_POLL);
     }
 
-    // Fast controller navigation timer ONLY while overlay HUD is open
-    if (g_overlay.IsVisible()) {
+    // Fast gamepad navigation polling ONLY while Overlay or PadCommander is visible
+    if (g_overlay.IsVisible() || g_commander.IsVisible()) {
         SetTimer(g_hHostWnd, TIMER_OVERLAY_POLL, 25, nullptr);
     } else {
         KillTimer(g_hHostWnd, TIMER_OVERLAY_POLL);
     }
 
-    // Gentle 1s UI refresh timer ONLY while Settings, Overlay, or recording is active
-    if (g_ui.IsVisible() || g_capture.IsRecording() || g_overlay.IsVisible()) {
+    // Gentle 1s controller-status refresh ONLY while Settings window is visible
+    if (g_ui.IsVisible()) {
         SetTimer(g_hHostWnd, TIMER_UI_REFRESH, 1000, nullptr);
     } else {
         KillTimer(g_hHostWnd, TIMER_UI_REFRESH);
@@ -209,11 +304,8 @@ void UpdateTimersForCurrentState() {
 
 void RefreshUiAndTray() {
     ControllerStatus st = g_input.QueryStatus(g_watchdogActive);
-    const bool rec = g_capture.IsRecording();
-    const uint64_t secs = g_capture.GetRecordingElapsedSeconds();
-    g_ui.UpdateState(g_cfg, st, rec, secs, g_lastEvent);
-    g_overlay.SetRecordingState(rec, secs);
-    g_tray.SetRecordingState(rec, st.connected ? (L"已连接：" + st.deviceHint) : L"等待手柄连接");
+    g_ui.UpdateState(g_cfg, st);
+    g_tray.SetTooltip(st.connected ? (L"已连接：" + st.deviceHint) : L"等待手柄连接");
     UpdateTimersForCurrentState();
 }
 
@@ -221,103 +313,56 @@ void TerminateForegroundGame(DWORD pid, const std::wstring& displayName) {
     if (pid == 0 || pid == GetCurrentProcessId()) return;
 
     std::wstring currentExe = QueryProcessExeName(pid);
-    if (IsProtectedSystemProcess(currentExe)) {
-        g_lastEvent = L"已拦截结束系统进程：" + currentExe;
-        RefreshUiAndTray();
-        return;
-    }
+    if (IsProtectedSystemProcess(currentExe)) return;
 
     const std::wstring label = !displayName.empty() ? displayName
                              : (!currentExe.empty() ? currentExe : (L"PID " + std::to_wstring(pid)));
 
     HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
     if (!hProc) {
-        DWORD err = GetLastError();
-        if (err == ERROR_ACCESS_DENIED) {
-            g_lastEvent = L"结束进程失败（权限不足，目标可能以管理员运行或受反作弊保护）：" + label;
-            if (g_cfg.showNotifications) {
-                g_toast.ShowStatus(ToastKind::Error, L"结束游戏失败", L"权限不足或受反作弊保护：" + label);
-            }
-        } else {
-            g_lastEvent = L"结束进程失败（进程可能已退出）：" + label;
-            if (g_cfg.showNotifications) {
-                g_toast.ShowStatus(ToastKind::Error, L"结束游戏失败", L"目标进程可能已退出：" + label);
-            }
+        if (g_cfg.showNotifications) {
+            g_toast.Show(ToastKind::Error, L"结束失败：" + label);
         }
-        RefreshUiAndTray();
         return;
     }
 
     BOOL ok = TerminateProcess(hProc, 1);
     CloseHandle(hProc);
 
-    if (ok) {
-        g_lastEvent = L"已结束前台进程：" + label;
-        if (g_cfg.showNotifications) {
-            g_toast.ShowStatus(ToastKind::Success, L"已结束游戏进程", label);
-        }
-    } else {
-        g_lastEvent = L"强制结束进程失败：" + label;
-        if (g_cfg.showNotifications) {
-            g_toast.ShowStatus(ToastKind::Error, L"结束游戏失败", L"系统拒绝结束：" + label);
-        }
+    if (g_cfg.showNotifications) {
+        g_toast.Show(ok ? ToastKind::Success : ToastKind::Error,
+                     (ok ? L"已结束 " : L"结束失败：") + label);
     }
-    RefreshUiAndTray();
+}
+
+void OpenFileManager() {
+    if (g_overlay.IsVisible()) {
+        g_overlay.Hide();
+    }
+    g_input.ResetOverlayNavState();
+    g_escWasDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    g_commander.Show();
+    UpdateTimersForCurrentState();
 }
 
 void ToggleOverlay() {
-    if (g_overlay.IsVisible()) {
+    if (g_commander.IsVisible()) {
+        g_commander.Hide();
+    } else if (g_overlay.IsVisible()) {
         g_overlay.Hide();
     } else {
         g_input.ResetOverlayNavState();
         g_escWasDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
         g_overlay.SetForegroundTarget(CaptureForegroundTarget());
-        g_overlay.SetRecordingState(g_capture.IsRecording(), g_capture.GetRecordingElapsedSeconds());
-        g_overlay.Show(g_cfg.saveDir);
+        g_overlay.Show();
     }
     UpdateTimersForCurrentState();
 }
 
-void TriggerScreenshot() {
-    g_lastEvent = L"正在截取当前屏幕...";
-    g_ui.SetLastEvent(g_lastEvent);
-    if (!g_capture.TakeScreenshotAsync(g_hHostWnd, g_cfg.saveDir)) {
-        g_lastEvent = L"上一张截图正在保存中，请稍候";
-        g_ui.SetLastEvent(g_lastEvent);
-    }
-}
-
-void ToggleRecording() {
-    if (g_capture.IsRecording()) {
-        g_lastEvent = L"正在停止并封装 MP4 录屏...";
-        g_ui.SetLastEvent(g_lastEvent);
-        g_capture.StopRecording();
-    } else {
-        if (g_capture.StartRecording(g_hHostWnd, g_cfg.saveDir, g_cfg.recordFps, g_cfg.recordSystemAudio)) {
-            g_lastEvent = L"已开始录屏，再次长按分享键或通过浮层停止";
-            if (g_cfg.showNotifications) {
-                g_toast.ShowStatus(ToastKind::Recording, L"开始录屏", L"再次长按分享键或通过浮层停止");
-            }
-            RefreshUiAndTray();
-        } else {
-            g_lastEvent = L"启动录屏失败";
-            g_ui.SetLastEvent(g_lastEvent);
-            if (g_cfg.showNotifications) {
-                g_toast.ShowStatus(ToastKind::Error, L"启动录屏失败", L"请检查保存目录权限或视频编码器");
-            }
-        }
-    }
-}
-
-void OpenSaveFolder() {
-    Config::EnsureDirectoryExists(g_cfg.saveDir);
-    ShellExecuteW(nullptr, L"open", g_cfg.saveDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-}
-
 void RequestCleanExit() {
     g_toast.Dismiss();
+    g_commander.Hide();
     g_overlay.Hide();
-    g_capture.StopRecordingAndWait();
     PostQuitMessage(0);
 }
 
@@ -329,13 +374,10 @@ void HandleShareStateChange(bool pressed, int source) {
     const ULONGLONG now = GetTickCount64();
 
     if (anyDown && !g_shareHeld) {
-        // Basic release debounce (120ms) prevents double firing on noisy BT/HID packets
         if (now - g_lastReleaseMs < 120) return;
 
         g_shareHeld      = true;
         g_longPressFired = false;
-        g_lastEvent      = L"检测到分享键按下...";
-        g_ui.SetLastEvent(g_lastEvent);
 
         if (g_cfg.enableLongPressRec) {
             SetTimer(g_hHostWnd, TIMER_LONG_PRESS, static_cast<UINT>(g_cfg.longPressMs), nullptr);
@@ -346,14 +388,13 @@ void HandleShareStateChange(bool pressed, int source) {
         g_lastReleaseMs = now;
 
         if (!g_longPressFired) {
-            TriggerScreenshot();
+            TriggerNvidiaScreenshot();
         }
     }
 }
 
 void HandleGuideStateChange(bool pressed, int source) {
     if (source < 0 || source > 2) return;
-    // If user explicitly bound Xbox Guide as Share fallback key, let Share fallback own it
     if (g_cfg.fallbackMode == FALLBACK_GUIDE) return;
 
     g_guideSrcDown[source] = pressed;
@@ -373,7 +414,6 @@ void HandleGuideStateChange(bool pressed, int source) {
 
 void ScheduleResumeRecovery() {
     if (!g_hHostWnd) return;
-    // Two-stage reinit after wake: 1.5s for fast USB/GIP + 5s for slow BLE reconnection
     SetTimer(g_hHostWnd, TIMER_RESUME_REINIT_1, 1500, nullptr);
     SetTimer(g_hHostWnd, TIMER_RESUME_REINIT_2, 5000, nullptr);
 }
@@ -410,23 +450,19 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_POWERBROADCAST:
             if (wParam == PBT_APMSUSPEND) {
                 g_toast.Dismiss();
+                g_commander.Hide();
                 g_overlay.Hide();
-                // Cleanly finalize active MP4 recording before system enters sleep/hibernate
-                if (g_capture.IsRecording()) {
-                    g_capture.StopRecordingAndWait();
-                }
                 g_srcDown[0] = g_srcDown[1] = g_srcDown[2] = false;
                 g_guideSrcDown[0] = g_guideSrcDown[1] = g_guideSrcDown[2] = false;
                 g_shareHeld = false;
                 g_guideHeld = false;
                 KillTimer(hwnd, TIMER_LONG_PRESS);
+                UpdateTimersForCurrentState();
                 return TRUE;
             }
             if (wParam == PBT_APMRESUMEAUTOMATIC ||
                 wParam == PBT_APMRESUMESUSPEND ||
                 wParam == PBT_APMRESUMECRITICAL) {
-                g_lastEvent = L"系统已从休眠唤醒，正在自动恢复手柄监听...";
-                g_ui.SetLastEvent(g_lastEvent);
                 ScheduleResumeRecovery();
                 return TRUE;
             }
@@ -455,54 +491,12 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             RefreshUiAndTray();
             return 0;
 
-        case WM_APP_SHOT_FINISHED: {
-            auto* heapMsg = reinterpret_cast<std::wstring*>(lParam);
-            std::wstring text = heapMsg ? *heapMsg : L"";
-            delete heapMsg;
-
-            if (wParam != 0) {
-                std::wstring fn = ExtractFileName(text);
-                g_lastEvent = L"已保存截图：" + fn;
-                if (g_cfg.showNotifications) {
-                    g_toast.ShowScreenshotSaved(L"截图已保存", fn, text);
-                }
-            } else {
-                g_lastEvent = L"截图失败：" + text;
-                if (g_cfg.showNotifications) {
-                    g_toast.ShowStatus(ToastKind::Error, L"截图失败", text);
-                }
+        case WM_APP_HOTKEY_DONE:
+            if (g_cfg.showNotifications) {
+                const WORD vk = static_cast<WORD>(wParam);
+                g_toast.Show(ToastKind::Success, vk == VK_F1 ? L"截图 (Alt+F1)" : L"录屏 (Alt+F9)");
             }
-            RefreshUiAndTray();
             return 0;
-        }
-
-        case WM_APP_REC_FINISHED: {
-            auto* heapMsg = reinterpret_cast<std::wstring*>(lParam);
-            std::wstring text = heapMsg ? *heapMsg : L"";
-            delete heapMsg;
-
-            if (wParam != 0) {
-                std::wstring fn = ExtractFileName(text);
-                g_lastEvent = L"录屏已保存：" + fn;
-                if (g_cfg.showNotifications) {
-                    int tw = 0, th = 0;
-                    uint64_t durSecs = 0;
-                    std::vector<uint8_t> thumbBgra;
-                    if (g_capture.TakeLastRecThumbnail(tw, th, thumbBgra, durSecs)) {
-                        g_toast.ShowVideoSaved(L"录屏已保存", fn, text, tw, th, thumbBgra, durSecs);
-                    } else {
-                        g_toast.ShowStatus(ToastKind::Success, L"录屏已保存", fn, text);
-                    }
-                }
-            } else {
-                g_lastEvent = L"录屏失败：" + text;
-                if (g_cfg.showNotifications) {
-                    g_toast.ShowStatus(ToastKind::Error, L"录屏失败", text);
-                }
-            }
-            RefreshUiAndTray();
-            return 0;
-        }
 
         case WM_TIMER:
             switch (wParam) {
@@ -510,7 +504,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     KillTimer(hwnd, TIMER_LONG_PRESS);
                     if (g_shareHeld && !g_longPressFired && g_cfg.enableLongPressRec) {
                         g_longPressFired = true;
-                        ToggleRecording();
+                        TriggerNvidiaRecord();
                     }
                     return 0;
 
@@ -521,15 +515,21 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 }
 
                 case TIMER_OVERLAY_POLL: {
-                    if (!g_overlay.IsVisible()) {
+                    const bool cmdVis = g_commander.IsVisible();
+                    const bool ovVis  = g_overlay.IsVisible();
+                    if (!cmdVis && !ovVis) {
                         KillTimer(hwnd, TIMER_OVERLAY_POLL);
                         return 0;
                     }
-                    // Edge-triggered Esc key steps back one level before closing overlay
+
                     const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
                     if (escDown && !g_escWasDown) {
                         g_escWasDown = true;
-                        g_overlay.HandleBack();
+                        if (cmdVis) {
+                            g_commander.HandleNav(OVNAV_B);
+                        } else {
+                            g_overlay.HandleBack();
+                        }
                         UpdateTimersForCurrentState();
                         return 0;
                     }
@@ -537,7 +537,11 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
                     OverlayNavKey nav = g_input.PollOverlayNav();
                     if (nav != OVNAV_NONE) {
-                        g_overlay.HandleNav(nav);
+                        if (cmdVis) {
+                            g_commander.HandleNav(nav);
+                        } else {
+                            g_overlay.HandleNav(nav);
+                        }
                         UpdateTimersForCurrentState();
                     }
                     return 0;
@@ -545,13 +549,12 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
                 case TIMER_OVERLAY_SHOT:
                     KillTimer(hwnd, TIMER_OVERLAY_SHOT);
-                    TriggerScreenshot();
+                    TriggerNvidiaScreenshot();
                     return 0;
 
                 case TIMER_RESUME_REINIT_1:
                     KillTimer(hwnd, TIMER_RESUME_REINIT_1);
                     g_input.Reinitialize();
-                    g_lastEvent = L"休眠唤醒后已自动恢复监听";
                     RefreshUiAndTray();
                     return 0;
 
@@ -574,7 +577,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 g_ui.ShowAndActivate();
                 RefreshUiAndTray();
             } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
-                g_tray.ShowContextMenu(g_capture.IsRecording(), g_cfg.autoStart);
+                g_tray.ShowContextMenu(g_cfg.autoStart);
             }
             return 0;
 
@@ -587,14 +590,17 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case IDM_TRAY_TOGGLE_OVERLAY:
                     ToggleOverlay();
                     return 0;
+                case IDM_TRAY_FILE_MANAGER:
+                    OpenFileManager();
+                    return 0;
+                case IDM_TRAY_STEAM_BP:
+                    LaunchSteamBigPicture();
+                    return 0;
                 case IDM_TRAY_SCREENSHOT:
-                    TriggerScreenshot();
+                    TriggerNvidiaScreenshot();
                     return 0;
                 case IDM_TRAY_TOGGLE_REC:
-                    ToggleRecording();
-                    return 0;
-                case IDM_TRAY_OPEN_FOLDER:
-                    OpenSaveFolder();
+                    TriggerNvidiaRecord();
                     return 0;
                 case IDM_TRAY_AUTOSTART:
                     g_cfg.autoStart = !g_cfg.autoStart;
@@ -613,8 +619,8 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_ENDSESSION:
             if (wParam) {
                 g_toast.Dismiss();
+                g_commander.Hide();
                 g_overlay.Hide();
-                g_capture.StopRecordingAndWait();
                 PostQuitMessage(0);
             }
             return 0;
@@ -630,7 +636,6 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     g_watchdogActive = hasWatchdog;
 
-    // Suppress OS crash dialogs so Watchdog can recover immediately
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     SetUnhandledExceptionFilter(WorkerUnhandledExceptionFilter);
 
@@ -647,19 +652,16 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
-    // Initialize GDI+ for crisp vector tray icons, Settings UI & Game Bar Overlay
     Gdiplus::GdiplusStartupInput gdipIn{};
     ULONG_PTR gdipToken = 0;
     Gdiplus::GdiplusStartup(&gdipToken, &gdipIn, nullptr);
 
     g_cfg = Config::Load();
-    Config::EnsureDirectoryExists(g_cfg.saveDir);
 
     g_msgTaskbar = RegisterWindowMessageW(L"TaskbarCreated");
     g_msgShowUi  = RegisterWindowMessageW(SHOW_UI_MSG_NAME);
 
-    // Create normal invisible top-level host window (NOT HWND_MESSAGE, so we receive
-    // WM_POWERBROADCAST, WM_DEVICECHANGE, WM_INPUT with RIDEV_INPUTSINK, and TaskbarCreated!)
+    // Top-level invisible host window (not HWND_MESSAGE, so WM_POWERBROADCAST / WM_DEVICECHANGE / TaskbarCreated arrive)
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
     wc.lpfnWndProc   = HostWndProc;
@@ -679,7 +681,6 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
         return 1;
     }
 
-    // Register HID device arrival/removal & lock-screen unlock notifications
     DEV_BROADCAST_DEVICEINTERFACE_W dbi{};
     dbi.dbcc_size       = sizeof(dbi);
     dbi.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
@@ -687,62 +688,56 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     g_hDevNotify = RegisterDeviceNotificationW(g_hHostWnd, &dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
     WTSRegisterSessionNotification(g_hHostWnd, NOTIFY_FOR_THIS_SESSION);
 
-    // Initialize Tray & Input Listeners (GameInput + Raw Input HID + XInput probe)
     g_tray.Initialize(g_hHostWnd);
     g_input.Initialize(g_hHostWnd);
 
-    // Build modern dark Settings Window
-    UiCallbacks cb{};
-    cb.onConfigChanged = [](const AppConfig& newCfg) {
+    // Settings Window
+    UiCallbacks uiCb{};
+    uiCb.onConfigChanged = [](const AppConfig& newCfg) {
         g_cfg = newCfg;
-        Config::EnsureDirectoryExists(g_cfg.saveDir);
         Config::Save(g_cfg);
         RefreshUiAndTray();
     };
-    cb.onTakeScreenshot  = []() { TriggerScreenshot(); };
-    cb.onToggleRecording = []() { ToggleRecording(); };
-    cb.onOpenSaveFolder  = []() { OpenSaveFolder(); };
-    cb.onMinimizeToTray  = []() {
+    uiCb.onMinimizeToTray = []() {
         g_ui.HideToTray();
         UpdateTimersForCurrentState();
     };
-    cb.onExitApp         = []() { RequestCleanExit(); };
+    uiCb.onExitApp = []() { RequestCleanExit(); };
+    g_ui.Create(g_hInst, g_hHostWnd, g_tray.GetAppIcon(), g_cfg, std::move(uiCb));
 
-    g_ui.Create(g_hInst, g_hHostWnd, g_tray.GetAppIcon(), g_cfg, std::move(cb));
-
-    // Build Game Bar-style Floating Overlay (triggered by Xbox Guide button)
+    // Xbox Guide Floating Overlay
     OverlayCallbacks ovCb{};
     ovCb.onScreenshot = []() {
-        // Delay 90ms after overlay hides so DWM finishes compositing a clean frame without the overlay
-        SetTimer(g_hHostWnd, TIMER_OVERLAY_SHOT, 90, nullptr);
+        // Wait 70ms after overlay hides before firing Alt+F1
+        SetTimer(g_hHostWnd, TIMER_OVERLAY_SHOT, 70, nullptr);
     };
-    ovCb.onToggleRecording = []() { ToggleRecording(); };
-    ovCb.onOpenFolder      = []() { OpenSaveFolder(); };
-    ovCb.onKillGame        = [](DWORD pid, const std::wstring& name) { TerminateForegroundGame(pid, name); };
-    ovCb.onLaunched        = [](const std::wstring& name, const std::wstring& /*path*/, bool isExe, bool ok) {
-        if (ok) {
-            g_lastEvent = (isExe ? L"已启动：" : L"已打开：") + name;
-            if (g_cfg.showNotifications) {
-                g_toast.ShowStatus(ToastKind::Success, isExe ? L"正在启动游戏" : L"已打开文件", name);
-            }
-        } else {
-            g_lastEvent = L"无法打开：" + name;
-            if (g_cfg.showNotifications) {
-                g_toast.ShowStatus(ToastKind::Error, L"打开失败", name);
-            }
-        }
-        RefreshUiAndTray();
-    };
-    ovCb.onExitApp         = []() { RequestCleanExit(); };
-    ovCb.onClosed          = []() { UpdateTimersForCurrentState(); };
+    ovCb.onToggleRecording       = []() { TriggerNvidiaRecord(); };
+    ovCb.onLaunchSteamBigPicture = []() { LaunchSteamBigPicture(); };
+    ovCb.onOpenFileManager       = []() { OpenFileManager(); };
+    ovCb.onKillGame              = [](DWORD pid, const std::wstring& name) { TerminateForegroundGame(pid, name); };
+    ovCb.onClosed                = []() { UpdateTimersForCurrentState(); };
     g_overlay.Create(g_hInst, std::move(ovCb));
+
+    // Integrated PadCommander Dual-Pane Gamepad File Manager (MIT)
+    PadCommanderCallbacks cmdCb{};
+    cmdCb.onLaunched = [](const std::wstring& name, const std::wstring& /*path*/, bool /*isExe*/, bool ok) {
+        if (g_cfg.showNotifications) {
+            g_toast.Show(ok ? ToastKind::Success : ToastKind::Error,
+                         ok ? (L"已启动 " + name) : (L"打开失败：" + name));
+        }
+    };
+    cmdCb.onStatusToast = [](const std::wstring& title, bool isError) {
+        if (g_cfg.showNotifications) {
+            g_toast.Show(isError ? ToastKind::Error : ToastKind::Success, title);
+        }
+    };
+    cmdCb.onClosed = []() { UpdateTimersForCurrentState(); };
+    g_commander.Create(g_hInst, std::move(cmdCb));
+
     g_toast.Create(g_hInst);
 
-    if (recoveredFromCrash) {
-        g_lastEvent = L"程序异常后已由守护进程自动拉起并恢复监听";
-        if (g_cfg.showNotifications) {
-            g_toast.ShowStatus(ToastKind::Success, L"已自动恢复运行", L"守护进程已自动重启并恢复手柄监听");
-        }
+    if (recoveredFromCrash && g_cfg.showNotifications) {
+        g_toast.Show(ToastKind::Success, L"已自动恢复运行");
     }
 
     if (!startMinimized) {
@@ -750,17 +745,15 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     }
     RefreshUiAndTray();
 
-    // Main zero-busy-wait event loop
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
-    // Clean teardown
     g_toast.Destroy();
+    g_commander.Destroy();
     g_overlay.Destroy();
-    g_capture.StopRecordingAndWait();
     g_ui.Destroy();
     g_input.Shutdown();
     g_tray.Shutdown();
@@ -784,25 +777,25 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, LPWSTR /*lpCmdLine*/, int /*nShowCmd*/) {
     g_hInst = hInstance;
 
-    // Enable Per-Monitor V2 DPI Awareness programmatically (belt-and-suspenders with manifest)
     using SetDpiCtxFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
     if (HMODULE hUser = GetModuleHandleW(L"user32.dll")) {
-        auto fn = reinterpret_cast<SetDpiCtxFn>(GetProcAddress(hUser, "SetProcessDpiAwarenessContext"));
+        auto fn = reinterpret_cast<SetDpiCtxFn>(
+            reinterpret_cast<void*>(GetProcAddress(hUser, "SetProcessDpiAwarenessContext")));
         if (fn) fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    bool isWorker    = false;
-    bool minimized   = false;
-    bool recovered   = false;
-    bool noWatchdog  = false;
+    bool isWorker   = false;
+    bool minimized  = false;
+    bool recovered  = false;
+    bool noWatchdog = false;
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
         for (int i = 1; i < argc; ++i) {
-            if (_wcsicmp(argv[i], L"--worker") == 0)      isWorker   = true;
-            else if (_wcsicmp(argv[i], L"--minimized") == 0) minimized  = true;
-            else if (_wcsicmp(argv[i], L"--recovered") == 0) recovered  = true;
+            if (_wcsicmp(argv[i], L"--worker") == 0)           isWorker   = true;
+            else if (_wcsicmp(argv[i], L"--minimized") == 0)   minimized  = true;
+            else if (_wcsicmp(argv[i], L"--recovered") == 0)   recovered  = true;
             else if (_wcsicmp(argv[i], L"--no-watchdog") == 0) noWatchdog = true;
         }
         LocalFree(argv);

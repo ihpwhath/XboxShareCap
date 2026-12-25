@@ -7,9 +7,6 @@
 
 struct UiCallbacks {
     std::function<void(const AppConfig&)> onConfigChanged;
-    std::function<void()>                 onTakeScreenshot;
-    std::function<void()>                 onToggleRecording;
-    std::function<void()>                 onOpenSaveFolder;
     std::function<void()>                 onMinimizeToTray;
     std::function<void()>                 onExitApp;
 };
@@ -28,33 +25,20 @@ public:
     bool IsVisible() const;
     HWND GetHwnd() const { return m_hwnd; }
 
-    void UpdateState(const AppConfig& cfg,
-                     const ControllerStatus& status,
-                     bool isRecording,
-                     uint64_t recSeconds,
-                     const std::wstring& lastEvent);
-
-    void SetLastEvent(const std::wstring& msg);
+    void UpdateState(const AppConfig& cfg, const ControllerStatus& status);
 
 private:
     enum class HitId {
         None = 0,
         BtnMinimize,
         BtnClose,
-        BtnBrowse,
-        BtnOpenDir,
         RowToggleRec,
-        RowToggleAudio,
         RowToggleAutoStart,
         RowToggleNotify,
         RowToggleAdvanced,
-        SegFps30,
-        SegFps60,
         SegFbNone,
         SegFbViewMenu,
         SegFbGuide,
-        BtnTestShot,
-        BtnTestRec,
         BtnExit,
         BtnHideTray,
     };
@@ -82,25 +66,21 @@ private:
     void OnAnimTick();
 
     HitId HitTest(int x, int y) const;
-    bool  PickFolderDialog(std::wstring& inOutDir);
     void  SyncToggleTargets(bool instant);
 
-    HWND             m_hwnd     = nullptr;
-    UINT             m_dpi      = 96;
+    HWND             m_hwnd         = nullptr;
+    HINSTANCE        m_hInst        = nullptr;
+    UINT             m_dpi          = 96;
     AppConfig        m_cfg{};
     ControllerStatus m_status{};
-    bool             m_recording    = false;
     bool             m_advancedOpen = false;
-    uint64_t         m_recSecs      = 0;
-    std::wstring     m_lastEvent;
     UiCallbacks      m_cb{};
 
-    // Smooth toggle switch animations [0..1]
-    float m_toggleAnim[4]   = {1.0f, 1.0f, 0.0f, 1.0f};
-    float m_toggleTarget[4] = {1.0f, 1.0f, 0.0f, 1.0f};
+    // Smooth toggle switch animations [0..1] for 3 core toggles
+    float m_toggleAnim[3]   = {1.0f, 0.0f, 1.0f};
+    float m_toggleTarget[3] = {1.0f, 0.0f, 1.0f};
     bool  m_animActive      = false;
 
-    // Interactive hit-test state
     std::vector<HitRect> m_hits;
     HitId m_hoverId       = HitId::None;
     HitId m_downId        = HitId::None;
