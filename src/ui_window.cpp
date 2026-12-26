@@ -9,7 +9,7 @@ namespace {
 constexpr wchar_t UI_WND_CLASS[] = L"XboxShareCap_CyberdeckSettings2077";
 constexpr float   UI_PAD         = 30.0f;
 constexpr float   UI_PANEL_W     = 446.0f;
-constexpr float   UI_PANEL_H     = 604.0f;
+constexpr float   UI_PANEL_H     = 546.0f;
 constexpr float   UI_LOGICAL_W   = UI_PANEL_W + UI_PAD * 2.0f;
 constexpr float   UI_LOGICAL_H   = UI_PANEL_H + UI_PAD * 2.0f;
 
@@ -158,9 +158,8 @@ void SettingsWindow::TriggerCyberPulse(float cx, float cy, const D2D1_COLOR_F& c
 }
 
 void SettingsWindow::SyncSpringTargets(bool instant) {
-    const float tVals[5] = {
+    const float tVals[4] = {
         m_cfg.enableLongPressRec ? 1.0f : 0.0f,
-        m_cfg.pauseGameOnOverlay ? 1.0f : 0.0f,
         m_cfg.autoStart          ? 1.0f : 0.0f,
         m_cfg.showNotifications  ? 1.0f : 0.0f,
         m_cfg.enableHaptics      ? 1.0f : 0.0f,
@@ -170,14 +169,14 @@ void SettingsWindow::SyncSpringTargets(bool instant) {
     const float lpSegT = static_cast<float>(LongPressMsToIdx(m_cfg.longPressMs));
 
     if (instant) {
-        for (int i = 0; i < 5; ++i) m_toggleSpring[i].Snap(tVals[i]);
+        for (int i = 0; i < 4; ++i) m_toggleSpring[i].Snap(tVals[i]);
         m_pageSpring.Snap(pageT);
         m_fbSegSpring.Snap(fbSegT);
         m_lpSegSpring.Snap(lpSegT);
         m_btnPress[0].Snap(0.0f);
         m_btnPress[1].Snap(0.0f);
     } else {
-        for (int i = 0; i < 5; ++i) m_toggleSpring[i].target = tVals[i];
+        for (int i = 0; i < 4; ++i) m_toggleSpring[i].target = tVals[i];
         m_pageSpring.target  = pageT;
         m_fbSegSpring.target = fbSegT;
         m_lpSegSpring.target = lpSegT;
@@ -270,7 +269,7 @@ void SettingsWindow::StepAnimation() {
     moving |= m_pageSpring.Step(dt, 0.28f, 0.84f);
     moving |= m_fbSegSpring.Step(dt, 0.20f, 0.80f);
     moving |= m_lpSegSpring.Step(dt, 0.20f, 0.80f);
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 4; ++i) {
         moving |= m_toggleSpring[i].Step(dt, 0.21f, 0.78f);
     }
     moving |= m_btnPress[0].Step(dt, 0.14f, 0.85f);
@@ -328,11 +327,6 @@ void SettingsWindow::OnClick(HitId id, int clickX, int clickY) {
         case HitId::RowToggleRec:
             m_cfg.enableLongPressRec = !m_cfg.enableLongPressRec;
             pulseCol = m_cfg.enableLongPressRec ? Theme::CyberCyan : Theme::CyberRed;
-            cfgChanged = true;
-            break;
-        case HitId::RowTogglePauseGame:
-            m_cfg.pauseGameOnOverlay = !m_cfg.pauseGameOnOverlay;
-            pulseCol = m_cfg.pauseGameOnOverlay ? Theme::CyberCyan : Theme::CyberRed;
             cfgChanged = true;
             break;
         case HitId::RowToggleAutoStart:
@@ -675,15 +669,14 @@ void SettingsWindow::Render() {
         Gfx::DrawChamfer(dc, m_surf, bgX, bgY, bgW, bgH, S(6), 0, S(6), 0, Theme::WithAlpha(linkCol, 0.78f * a0), S(1.0f));
         Gfx::DrawTextStr(dc, m_surf, badgeTxt, m_fmtBadge, bgX, bgY, bgW, bgH, Theme::WithAlpha(linkCol, a0));
 
-        // 2. 5 Chamfered Armor Switch Rows
+        // 2. 4 Chamfered Armor Switch Rows
         struct SwitchRow {
             HitId          id;
             const wchar_t* label;
             D2D1_COLOR_F   accent;
         };
-        const SwitchRow rows[5] = {
+        const SwitchRow rows[4] = {
             { HitId::RowToggleRec,       L"长按分享键录屏", Theme::CyberRed    },
-            { HitId::RowTogglePauseGame, L"浮层时暂停游戏", Theme::CyberCyan   },
             { HitId::RowToggleAutoStart, L"开机自动启动",   Theme::CyberCyan   },
             { HitId::RowToggleNotify,    L"灵动岛提示",     Theme::CyberYellow },
             { HitId::RowToggleHaptics,   L"手柄触觉反馈",   Theme::CyberCyan   },
@@ -693,7 +686,7 @@ void SettingsWindow::Render() {
         const float rowH  = S(52.0f);
         const float rGap  = S(7.0f);
 
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 4; ++i) {
             const float ry = listY + i * (rowH + rGap);
             if (interact0) addHit(rows[i].id, ox, ry, bodyW, rowH);
             const bool hov = (m_hoverId == rows[i].id);
@@ -703,21 +696,18 @@ void SettingsWindow::Render() {
                                Theme::WithAlpha(hov ? Theme::CyberCyan : Theme::CyberRed, (hov ? 0.80f : 0.34f) * a0),
                                S(1.0f));
 
-            // Glowing vertical color bar at left
             dc->FillRectangle(D2D1::RectF(ox + S(12.0f), ry + S(14.0f), ox + S(16.0f), ry + rowH - S(14.0f)),
                               m_surf.Brush(Theme::WithAlpha(rows[i].accent, a0)));
 
-            // Tactical icon
             const float icX = ox + S(34.0f);
             const float icY = ry + rowH * 0.5f;
             const float icS = S(17.5f);
             const D2D1_COLOR_F icCol = Theme::WithAlpha(rows[i].accent, 0.92f * a0);
             switch (i) {
                 case 0: Gfx::Icons::Record     (dc, m_surf, icX, icY, icS, icCol); break;
-                case 1: Gfx::Icons::ShieldPause(dc, m_surf, icX, icY, icS, icCol); break;
-                case 2: Gfx::Icons::Bolt       (dc, m_surf, icX, icY, icS, icCol); break;
-                case 3: Gfx::Icons::Bell       (dc, m_surf, icX, icY, icS, icCol); break;
-                case 4: Gfx::Icons::HapticWaves(dc, m_surf, icX, icY, icS, icCol); break;
+                case 1: Gfx::Icons::Bolt       (dc, m_surf, icX, icY, icS, icCol); break;
+                case 2: Gfx::Icons::Bell       (dc, m_surf, icX, icY, icS, icCol); break;
+                case 3: Gfx::Icons::HapticWaves(dc, m_surf, icX, icY, icS, icCol); break;
             }
 
             Gfx::DrawTextStr(dc, m_surf, rows[i].label, m_fmtRow,
@@ -732,7 +722,7 @@ void SettingsWindow::Render() {
         }
 
         // 3. Advanced Navigation Row Card
-        const float advY = listY + 5.0f * (rowH + rGap) + S(4.0f);
+        const float advY = listY + 4.0f * (rowH + rGap) + S(4.0f);
         const float advH = S(50.0f);
         if (interact0) addHit(HitId::RowOpenAdvanced, ox, advY, bodyW, advH);
         const bool advHov = (m_hoverId == HitId::RowOpenAdvanced);

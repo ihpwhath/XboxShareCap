@@ -93,7 +93,6 @@ AppConfig Load() {
     std::wstring ini = GetConfigFilePath();
 
     cfg.enableLongPressRec = GetPrivateProfileIntW(L"General", L"EnableLongPressRec", 1, ini.c_str()) != 0;
-    cfg.pauseGameOnOverlay = GetPrivateProfileIntW(L"General", L"PauseGameOnOverlay", 1, ini.c_str()) != 0;
     cfg.showNotifications  = GetPrivateProfileIntW(L"General", L"ShowNotifications",  1, ini.c_str()) != 0;
     cfg.enableHaptics      = GetPrivateProfileIntW(L"General", L"EnableHaptics",      1, ini.c_str()) != 0;
     cfg.longPressMs        = std::clamp<int>(
@@ -114,7 +113,6 @@ bool Save(const AppConfig& cfg) {
     std::wstring ini = GetConfigFilePath();
 
     WritePrivateProfileStringW(L"General", L"EnableLongPressRec", cfg.enableLongPressRec ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"General", L"PauseGameOnOverlay", cfg.pauseGameOnOverlay ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"General", L"ShowNotifications",  cfg.showNotifications  ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"General", L"EnableHaptics",      cfg.enableHaptics      ? L"1" : L"0", ini.c_str());
 

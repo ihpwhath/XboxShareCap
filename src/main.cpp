@@ -7,7 +7,6 @@
 #include "pad_commander.h"
 #include "toast.h"
 #include "backdrop.h"
-#include "game_freeze.h"
 #include "gpu_ui.h"
 #include "watchdog.h"
 #include "spring.h"
@@ -34,11 +33,9 @@ UINT                 g_msgTaskbar          = 0;
 UINT                 g_msgShowUi           = 0;
 bool                 g_watchdogActive      = false;
 
-// Foreground focus & crash-safe game pause guard
+// Remember foreground window before Overlay / PadCommander opens so focus returns seamlessly
 HWND                 g_prevGameWnd         = nullptr;
 bool                 g_suppressFocusReturn = false;
-ForegroundTargetInfo g_pendingFreezeTarget{};
-GameFreezeGuard      g_freeze;
 
 // Live NVIDIA recording toggle tracker (synced across Share key, Overlay, Dynamic Island & Tray)
 bool                 g_isRecording         = false;
@@ -74,8 +71,6 @@ ULONGLONG            g_lastGuideToggleMs   = 0;
 bool                 g_escWasDown          = false;
 
 LONG WINAPI WorkerUnhandledExceptionFilter(EXCEPTION_POINTERS* /*ep*/) {
-    // Immediately unfreeze any paused foreground game before Watchdog restarts us
-    GameFreezeGuard::ResumeFromSharedMemory();
     TerminateProcess(GetCurrentProcess(), 0xE0000001u);
     return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -230,29 +225,10 @@ ForegroundTargetInfo CaptureForegroundTarget() {
     return info;
 }
 
-void ScheduleGameFreezeIfEnabled(const ForegroundTargetInfo& target) {
-    if (!g_hHostWnd) return;
-    KillTimer(g_hHostWnd, TIMER_FREEZE_GAME);
-    g_pendingFreezeTarget = {};
-    if (!g_cfg.pauseGameOnOverlay || !target.killable || target.pid == 0) return;
-    if (GameFreezeGuard::IsExcludedFromFreeze(target.exeName)) return;
-
-    // 45ms grace window lets DX11 Exclusive Fullscreen games process WM_ACTIVATEAPP(FALSE) cleanly
-    g_pendingFreezeTarget = target;
-    SetTimer(g_hHostWnd, TIMER_FREEZE_GAME, 45, nullptr);
-}
-
-void CancelFreezeAndResumeGame() {
-    if (g_hHostWnd) KillTimer(g_hHostWnd, TIMER_FREEZE_GAME);
-    g_pendingFreezeTarget = {};
-    g_freeze.Resume();
-}
-
 void UpdateTimersForCurrentState();
 
 void OnFloatingSurfaceClosed() {
     if (g_overlay.IsWindowShown() || g_commander.IsWindowShown()) return;
-    CancelFreezeAndResumeGame();
     g_backdrop.Hide();
     g_toast.SetSuppressedByOverlay(false);
     MaybeRestorePreviousForeground();
@@ -334,7 +310,6 @@ bool InvokeSetSuspendState(bool hibernate) {
 
 void TriggerSystemSleep() {
     g_suppressFocusReturn = true;
-    CancelFreezeAndResumeGame();
     g_backdrop.HideImmediate();
     g_input.StopHaptics();
     g_toast.Dismiss();
@@ -345,7 +320,6 @@ void TriggerSystemSleep() {
 
 void TriggerSystemHibernate() {
     g_suppressFocusReturn = true;
-    CancelFreezeAndResumeGame();
     g_backdrop.HideImmediate();
     g_input.StopHaptics();
     g_toast.Dismiss();
@@ -356,7 +330,6 @@ void TriggerSystemHibernate() {
 
 void TriggerSystemShutdown() {
     g_suppressFocusReturn = true;
-    CancelFreezeAndResumeGame();
     g_backdrop.HideImmediate();
     g_input.StopHaptics();
     g_toast.Dismiss();
@@ -401,7 +374,6 @@ std::wstring QueryRegistryString(HKEY root, const wchar_t* subkey, const wchar_t
 
 void LaunchSteamBigPicture() {
     g_suppressFocusReturn = true;
-    CancelFreezeAndResumeGame();
 
     HINSTANCE res = ShellExecuteW(
         nullptr, L"open", L"steam://open/bigpicture", nullptr, nullptr, SW_SHOWNORMAL);
@@ -488,9 +460,6 @@ void RefreshUiAndTray() {
 
 void TerminateForegroundGame(DWORD pid, const std::wstring& displayName) {
     g_suppressFocusReturn = true;
-    if (g_hHostWnd) KillTimer(g_hHostWnd, TIMER_FREEZE_GAME);
-    g_pendingFreezeTarget = {};
-
     if (pid == 0 || pid == GetCurrentProcessId()) return;
 
     std::wstring currentExe = QueryProcessExeName(pid);
@@ -501,7 +470,6 @@ void TerminateForegroundGame(DWORD pid, const std::wstring& displayName) {
 
     HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
     if (!hProc) {
-        g_freeze.Resume();
         if (g_cfg.showNotifications) {
             g_toast.ShowBanner(IslandIcon::Error, L"结束失败：" + label);
         }
@@ -511,9 +479,6 @@ void TerminateForegroundGame(DWORD pid, const std::wstring& displayName) {
     BOOL ok = TerminateProcess(hProc, 1);
     CloseHandle(hProc);
 
-    if (ok) g_freeze.ClearIfPidTerminated(pid);
-    else    g_freeze.Resume();
-
     if (g_cfg.showNotifications) {
         g_toast.ShowBanner(ok ? IslandIcon::Check : IslandIcon::Error,
                            (ok ? L"已结束 " : L"结束失败：") + label);
@@ -522,17 +487,14 @@ void TerminateForegroundGame(DWORD pid, const std::wstring& displayName) {
 
 void OpenFileManager() {
     const bool fromOverlay = g_overlay.IsWindowShown();
-    ForegroundTargetInfo target{};
     if (!fromOverlay) {
         RememberPreviousForegroundIfExternal();
-        target = CaptureForegroundTarget();
     }
 
     g_toast.SetSuppressedByOverlay(true);
     g_input.ResetOverlayNavState();
     g_escWasDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
 
-    // Show PadCommander first so switching from Overlay never drops Backdrop or resumes game!
     g_commander.Show();
     g_backdrop.ShowOnMonitor(g_commander.GetActiveMonitor(), g_commander.GetHwnd());
 
@@ -540,8 +502,6 @@ void OpenFileManager() {
         g_suppressFocusReturn = true;
         g_overlay.HideImmediate();
         g_suppressFocusReturn = false;
-    } else {
-        ScheduleGameFreezeIfEnabled(target);
     }
     UpdateTimersForCurrentState();
 }
@@ -555,24 +515,21 @@ void ToggleOverlay() {
         g_overlay.Hide();
     } else {
         RememberPreviousForegroundIfExternal();
-        ForegroundTargetInfo target = CaptureForegroundTarget();
         g_suppressFocusReturn = false;
         g_input.ResetOverlayNavState();
         g_escWasDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-        g_overlay.SetForegroundTarget(target);
+        g_overlay.SetForegroundTarget(CaptureForegroundTarget());
         g_overlay.SetRecordingState(g_isRecording, g_recStartMs);
         g_toast.SetSuppressedByOverlay(true);
         PlayHapticIfEnabled(HapticCue::Tick);
         g_overlay.Show();
         g_backdrop.ShowOnMonitor(g_overlay.GetActiveMonitor(), g_overlay.GetHwnd());
-        ScheduleGameFreezeIfEnabled(target);
     }
     UpdateTimersForCurrentState();
 }
 
 void RequestCleanExit() {
     g_suppressFocusReturn = true;
-    CancelFreezeAndResumeGame();
     g_input.StopHaptics();
     g_toast.Dismiss();
     g_backdrop.HideImmediate();
@@ -586,7 +543,6 @@ void FireShareCaptureAction(bool isRecord) {
     const bool uiWasOpen = g_overlay.IsWindowShown() || g_commander.IsWindowShown();
     if (uiWasOpen) {
         g_suppressFocusReturn = false;
-        CancelFreezeAndResumeGame();
         g_backdrop.HideImmediate();
         g_commander.HideImmediate();
         g_overlay.HideImmediate();
@@ -694,7 +650,6 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_POWERBROADCAST:
             if (wParam == PBT_APMSUSPEND) {
                 g_suppressFocusReturn = true;
-                CancelFreezeAndResumeGame();
                 g_isRecording = false;
                 g_recStartMs  = 0;
                 g_overlay.SetRecordingState(false, 0);
@@ -773,14 +728,6 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             switch (wParam) {
                 case TIMER_HAPTIC_STEP:
                     g_input.OnHapticTimer();
-                    return 0;
-
-                case TIMER_FREEZE_GAME:
-                    KillTimer(hwnd, TIMER_FREEZE_GAME);
-                    if ((g_overlay.IsWindowShown() || g_commander.IsWindowShown()) &&
-                        g_cfg.pauseGameOnOverlay && g_pendingFreezeTarget.pid != 0) {
-                        g_freeze.Freeze(g_pendingFreezeTarget.pid, g_pendingFreezeTarget.exeName);
-                    }
                     return 0;
 
                 case TIMER_SHOT_SAVED:
@@ -927,7 +874,6 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_ENDSESSION:
             if (wParam) {
                 g_suppressFocusReturn = true;
-                CancelFreezeAndResumeGame();
                 g_input.StopHaptics();
                 g_toast.Dismiss();
                 g_backdrop.HideImmediate();
@@ -963,7 +909,6 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     }
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    g_freeze.Initialize();
     GpuEngine::Instance().Initialize();
 
     g_cfg = Config::Load();
@@ -984,7 +929,6 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
 
     if (!g_hHostWnd) {
         GpuEngine::Instance().Shutdown();
-        g_freeze.Shutdown();
         CoUninitialize();
         ReleaseMutex(hWorkerMutex);
         CloseHandle(hWorkerMutex);
@@ -1003,13 +947,13 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     g_tray.Initialize(g_hHostWnd);
     g_input.Initialize(g_hHostWnd);
 
-    // Full-screen GPU Obsidian Backdrop behind Overlay & PadCommander
+    // Full-screen GPU Backdrop behind Overlay & PadCommander
     g_backdrop.Create(g_hInst, []() {
         if (g_commander.IsVisible())    g_commander.Hide();
         else if (g_overlay.IsVisible()) g_overlay.Hide();
     });
 
-    // Settings Window
+    // Settings Cyberdeck Terminal
     UiCallbacks uiCb{};
     uiCb.onConfigChanged = [](const AppConfig& newCfg) {
         const bool turnedOnHaptics = (!g_cfg.enableHaptics && newCfg.enableHaptics);
@@ -1018,7 +962,6 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
         g_cfg = newCfg;
         if (!g_cfg.enableHaptics) g_input.StopHaptics();
         else if (turnedOnHaptics) g_input.PlayHaptic(HapticCue::Tick);
-        if (!g_cfg.pauseGameOnOverlay) CancelFreezeAndResumeGame();
         if (turnedOffNotify) g_toast.Dismiss();
         else if (turnedOnNotify && g_isRecording) g_toast.StartRecordingIsland(g_recStartMs);
         Config::Save(g_cfg);
@@ -1036,7 +979,7 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     uiCb.onExitApp = []() { RequestCleanExit(); };
     g_ui.Create(g_hInst, g_hHostWnd, g_tray.GetAppIcon(), g_cfg, std::move(uiCb));
 
-    // Xbox Guide Floating Overlay
+    // Xbox Guide 2077 Kiroshi Floating HUD
     OverlayCallbacks ovCb{};
     ovCb.onScreenshot = []() {
         SetTimer(g_hHostWnd, TIMER_OVERLAY_SHOT, 110, nullptr);
@@ -1054,7 +997,7 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     ovCb.onClosed                = []() { OnFloatingSurfaceClosed(); };
     g_overlay.Create(g_hInst, std::move(ovCb));
 
-    // Integrated PadCommander Dual-Pane Gamepad File Manager (MIT)
+    // Integrated PadCommander Dual-Pane File Manager (MIT)
     PadCommanderCallbacks cmdCb{};
     cmdCb.onLaunched = [](const std::wstring& name, const std::wstring& /*path*/, bool /*isExe*/, bool ok) {
         if (ok) g_suppressFocusReturn = true;
@@ -1080,7 +1023,7 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     g_commander.SetInitialPaths(g_cfg.leftPaneDir, g_cfg.rightPaneDir);
     g_commander.Create(g_hInst, std::move(cmdCb));
 
-    // Top-Center Dynamic Island
+    // Top-Center Enlarged 2077 Kiroshi Dynamic Island
     g_toast.Create(g_hInst);
 
     if (recoveredFromCrash && g_cfg.showNotifications) {
@@ -1098,7 +1041,6 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
         DispatchMessageW(&msg);
     }
 
-    g_freeze.Shutdown();
     g_toast.Destroy();
     g_commander.Destroy();
     g_overlay.Destroy();

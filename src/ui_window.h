@@ -42,7 +42,6 @@ private:
         BtnClose,
         BtnNavBack,
         RowToggleRec,
-        RowTogglePauseGame,
         RowToggleAutoStart,
         RowToggleNotify,
         RowToggleHaptics,
@@ -114,7 +113,7 @@ private:
     AnimClock          m_clock{};
     Spring             m_openSpring{};
     Spring             m_pageSpring{};
-    Spring             m_toggleSpring[5]{};
+    Spring             m_toggleSpring[4]{};
     Spring             m_fbSegSpring{};
     Spring             m_lpSegSpring{};
     Spring             m_btnPress[2]{};

@@ -1,5 +1,4 @@
 #include "watchdog.h"
-#include "game_freeze.h"
 
 #include <deque>
 
@@ -124,9 +123,6 @@ int RunGuardian(bool startMinimized) {
             GetExitCodeProcess(pi.hProcess, &exitCode);
         }
         CloseHandle(pi.hProcess);
-
-        // Ironclad safety: if worker crashed/died while pausing a game, immediately resume it!
-        GameFreezeGuard::ResumeFromSharedMemory();
 
         // Clean exit (user clicked Exit or system shutting down): guardian exits too
         if (g_sessionEnding || exitCode == 0) {

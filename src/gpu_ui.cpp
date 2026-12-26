@@ -1143,17 +1143,6 @@ void FileDoc(ID2D1DeviceContext* dc, GpuSurface& s, float cx, float cy, float sz
     dc->DrawLine(D2D1::Point2F(x + w * 0.22f, y + h * 0.62f), D2D1::Point2F(x + w * 0.62f, y + h * 0.62f), br, sw, st);
 }
 
-void ShieldPause(ID2D1DeviceContext* dc, GpuSurface& s, float cx, float cy, float sz, const D2D1_COLOR_F& col) {
-    auto* br = s.Brush(col);
-    auto* st = GpuEngine::Instance().RoundStroke();
-    float sw = std::max(1.5f, sz * 0.09f);
-    float r  = sz * 0.38f;
-    dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), br, sw);
-    float dx = sz * 0.12f, dy = sz * 0.16f;
-    dc->DrawLine(D2D1::Point2F(cx - dx, cy - dy), D2D1::Point2F(cx - dx, cy + dy), br, sw * 1.15f, st);
-    dc->DrawLine(D2D1::Point2F(cx + dx, cy - dy), D2D1::Point2F(cx + dx, cy + dy), br, sw * 1.15f, st);
-}
-
 void Bolt(ID2D1DeviceContext* dc, GpuSurface& s, float cx, float cy, float sz, const D2D1_COLOR_F& col) {
     auto* br = s.Brush(col);
     auto* st = GpuEngine::Instance().RoundStroke();

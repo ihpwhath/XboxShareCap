@@ -21,7 +21,7 @@
 // Application identity
 inline constexpr wchar_t APP_NAME[]         = L"XboxShareCap";
 inline constexpr wchar_t APP_TITLE[]        = L"XboxShareCap";
-inline constexpr wchar_t APP_VERSION[]      = L"6.0.0";
+inline constexpr wchar_t APP_VERSION[]      = L"6.1.0";
 inline constexpr wchar_t WATCHDOG_MUTEX[]   = L"Local\\XboxShareCap_Watchdog_SingleInstance_v1";
 inline constexpr wchar_t WORKER_MUTEX[]     = L"Local\\XboxShareCap_Worker_SingleInstance_v1";
 inline constexpr wchar_t SHOW_UI_MSG_NAME[] = L"XboxShareCap_ShowSettingsWindow_v1";
@@ -50,7 +50,6 @@ enum AppTimers : UINT_PTR {
     TIMER_TOAST_HOLD      = 1011,
     TIMER_OVERLAY_REC     = 1013,
     TIMER_HAPTIC_STEP     = 1014,
-    TIMER_FREEZE_GAME     = 1015,
     TIMER_SHOT_SAVED      = 1016,
     TIMER_TOAST_PULSE     = 1017,
     TIMER_CONN_DEBOUNCE   = 1018,
@@ -92,10 +91,9 @@ enum FallbackMode : int {
 
 struct AppConfig {
     bool         enableLongPressRec = true;  // Long press Share -> NVIDIA Alt+F9
-    bool         pauseGameOnOverlay = true;  // Freeze foreground single-player game while HUD/Commander is open
     bool         autoStart          = false; // HKCU Run (default OFF)
     bool         showNotifications  = true;  // Dynamic Island toast
-    bool         enableHaptics      = true;  // Xbox controller Taptic-style micro-haptics
+    bool         enableHaptics      = true;  // Xbox controller micro-haptics
     int          longPressMs        = 600;   // 400 / 600 / 800 / 1000 ms
     int          fallbackMode       = FALLBACK_NONE;
     std::wstring leftPaneDir;
