@@ -3,4 +3,8 @@
 *.res
 *.pdb
 *.ilk
+*.log
+*.tmp
 XboxShareCap.ini
+.DS_Store
+Thumbs.db
