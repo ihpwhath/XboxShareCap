@@ -1,9 +1,8 @@
 #include "pad_commander.h"
-#include "gfx_cache.h"
 
 #include <shellapi.h>
 #include <shlobj.h>
-#include <gdiplus.h>
+#include <windowsx.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -11,67 +10,16 @@
 
 namespace {
 
-constexpr wchar_t PC_WND_CLASS[]  = L"XboxShareCap_PadCommanderWnd";
-constexpr float   PC_PAD          = 30.0f; // Headroom for spring shadow & sheet bounce
-constexpr float   PC_PANEL_W      = 1000.0f;
-constexpr float   PC_PANEL_H      = 620.0f;
+constexpr wchar_t PC_WND_CLASS[]  = L"XboxShareCap_GpuPadCommanderWnd";
+constexpr float   PC_PAD          = 30.0f;
+constexpr float   PC_PANEL_W      = 980.0f;
+constexpr float   PC_PANEL_H      = 610.0f;
 constexpr float   PC_LOGICAL_W    = PC_PANEL_W + PC_PAD * 2.0f;
 constexpr float   PC_LOGICAL_H    = PC_PANEL_H + PC_PAD * 2.0f;
 constexpr int     PC_VISIBLE_ROWS = 9;
 
-// Apple-grade Neutral Dark Material + Xbox Green Palette
-const Gdiplus::Color PC_BG_TOP      (248,  24,  26,  30);
-const Gdiplus::Color PC_BG_BOT      (248,  15,  16,  19);
-const Gdiplus::Color PC_RIM_TOP     ( 38, 255, 255, 255);
-const Gdiplus::Color PC_RIM_BOT     (  8, 255, 255, 255);
-const Gdiplus::Color PC_PANE_BG     (255,  23,  25,  29);
-const Gdiplus::Color PC_ROW_HOV     (255,  34,  37,  43);
-const Gdiplus::Color PC_BORDER      (255,  46,  50,  57);
-const Gdiplus::Color PC_DIVIDER     ( 24, 255, 255, 255);
-
-const Gdiplus::Color PC_TEXT_PRI    (255, 246, 247, 250);
-const Gdiplus::Color PC_TEXT_SEC    (255, 152, 158, 168);
-const Gdiplus::Color PC_TEXT_MUTED  (255, 104, 110, 120);
-
-const Gdiplus::Color PC_GREEN       (255,  34, 197,  94);
-const Gdiplus::Color PC_GREEN_XBOX  (255,  16, 124,  16);
-
-Gdiplus::Color PcLerpColor(const Gdiplus::Color& a, const Gdiplus::Color& b, float t) {
-    t = std::max(0.0f, std::min(1.0f, t));
-    auto mix = [&](BYTE c1, BYTE c2) -> BYTE {
-        return static_cast<BYTE>(c1 + (c2 - c1) * t + 0.5f);
-    };
-    return Gdiplus::Color(mix(a.GetA(), b.GetA()),
-                          mix(a.GetR(), b.GetR()),
-                          mix(a.GetG(), b.GetG()),
-                          mix(a.GetB(), b.GetB()));
-}
-
-void PcAddRoundRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
-    float d = std::min(r * 2.0f, std::min(w, h));
-    if (d <= 0.5f) {
-        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
-        return;
-    }
-    path.AddArc(x,         y,         d, d, 180.0f, 90.0f);
-    path.AddArc(x + w - d, y,         d, d, 270.0f, 90.0f);
-    path.AddArc(x + w - d, y + h - d, d, d,   0.0f, 90.0f);
-    path.AddArc(x,         y + h - d, d, d,  90.0f, 90.0f);
-    path.CloseFigure();
-}
-
-void PcFillRoundRect(Gdiplus::Graphics& g, const Gdiplus::Brush& b,
-                     float x, float y, float w, float h, float r) {
-    Gdiplus::GraphicsPath p;
-    PcAddRoundRect(p, x, y, w, h, r);
-    g.FillPath(&b, &p);
-}
-
-void PcDrawRoundRect(Gdiplus::Graphics& g, const Gdiplus::Pen& pen,
-                     float x, float y, float w, float h, float r) {
-    Gdiplus::GraphicsPath p;
-    PcAddRoundRect(p, x, y, w, h, r);
-    g.DrawPath(&pen, &p);
+void SafeReleaseFmt(IDWriteTextFormat*& f) {
+    if (f) { f->Release(); f = nullptr; }
 }
 
 std::wstring GetKnownFolderStr(REFKNOWNFOLDERID id) {
@@ -127,7 +75,7 @@ std::wstring LeafOf(const std::wstring& path) {
     return (pos != std::wstring::npos && pos + 1 < p.size()) ? p.substr(pos + 1) : p;
 }
 
-// SHFileOperation helper ported from PadCommander src/platform/windows.rs
+// SHFileOperation helper ported from PadCommander (MIT)
 bool RunShellFileOp(UINT func, const std::vector<std::wstring>& srcs, const std::wstring& dstDir, bool allowUndo) {
     if (srcs.empty()) return false;
     std::wstring from;
@@ -154,62 +102,7 @@ bool RunShellFileOp(UINT func, const std::vector<std::wstring>& srcs, const std:
     return (rc == 0 && !op.fAnyOperationsAborted);
 }
 
-
-void DrawDriveGlyph(Gdiplus::Graphics& g, float cx, float cy, float s, const Gdiplus::Color& col) {
-    Gdiplus::Pen pen(col, std::max(1.5f, s * 0.08f));
-    pen.SetLineJoin(Gdiplus::LineJoinRound);
-    const float w = s * 0.88f, h = s * 0.60f;
-    const float x = cx - w * 0.5f, y = cy - h * 0.5f;
-    PcDrawRoundRect(g, pen, x, y, w, h, s * 0.12f);
-    g.DrawLine(&pen, x, y + h * 0.58f, x + w, y + h * 0.58f);
-    Gdiplus::SolidBrush dot(col);
-    float dr = s * 0.06f;
-    g.FillEllipse(&dot, x + w * 0.76f - dr, y + h * 0.79f - dr, dr * 2, dr * 2);
-}
-
-void DrawFolderGlyph(Gdiplus::Graphics& g, float cx, float cy, float s, const Gdiplus::Color& col) {
-    const float w = s * 0.88f, h = s * 0.68f;
-    const float x = cx - w * 0.5f, y = cy - h * 0.5f;
-    Gdiplus::GraphicsPath p;
-    p.AddLine(x, y + h * 0.22f, x, y + h * 0.90f);
-    p.AddLine(x, y + h * 0.90f, x + w, y + h * 0.90f);
-    p.AddLine(x + w, y + h * 0.90f, x + w, y + h * 0.22f);
-    p.AddLine(x + w, y + h * 0.22f, x + w * 0.46f, y + h * 0.22f);
-    p.AddLine(x + w * 0.46f, y + h * 0.22f, x + w * 0.36f, y + h * 0.05f);
-    p.AddLine(x + w * 0.36f, y + h * 0.05f, x, y + h * 0.05f);
-    p.CloseFigure();
-    Gdiplus::Pen pen(col, std::max(1.5f, s * 0.08f));
-    pen.SetLineJoin(Gdiplus::LineJoinRound);
-    g.DrawPath(&pen, &p);
-}
-
-void DrawExeGlyph(Gdiplus::Graphics& g, float cx, float cy, float s, const Gdiplus::Color& col) {
-    Gdiplus::Pen pen(col, std::max(1.6f, s * 0.08f));
-    float r = s * 0.40f;
-    g.DrawEllipse(&pen, cx - r, cy - r, r * 2, r * 2);
-    Gdiplus::SolidBrush fill(col);
-    Gdiplus::PointF tri[3] = {
-        { cx - s * 0.10f, cy - s * 0.16f },
-        { cx - s * 0.10f, cy + s * 0.16f },
-        { cx + s * 0.18f, cy             },
-    };
-    g.FillPolygon(&fill, tri, 3);
-}
-
-void DrawFileGlyph(Gdiplus::Graphics& g, float cx, float cy, float s, const Gdiplus::Color& col) {
-    Gdiplus::Pen pen(col, std::max(1.5f, s * 0.08f));
-    const float w = s * 0.66f, h = s * 0.82f;
-    const float x = cx - w * 0.5f, y = cy - h * 0.5f;
-    PcDrawRoundRect(g, pen, x, y, w, h, s * 0.10f);
-    g.DrawLine(&pen, x + w * 0.22f, y + h * 0.38f, x + w * 0.78f, y + h * 0.38f);
-    g.DrawLine(&pen, x + w * 0.22f, y + h * 0.60f, x + w * 0.64f, y + h * 0.60f);
-}
-
 } // namespace
-
-PadCommanderWindow::~PadCommanderWindow() {
-    Destroy();
-}
 
 bool PadCommanderWindow::Create(HINSTANCE hInst, PadCommanderCallbacks cb) {
     m_hInst = hInst;
@@ -217,6 +110,7 @@ bool PadCommanderWindow::Create(HINSTANCE hInst, PadCommanderCallbacks cb) {
 
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
+    wc.style         = CS_DBLCLKS;
     wc.lpfnWndProc   = WndProcStatic;
     wc.hInstance     = hInst;
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
@@ -224,95 +118,75 @@ bool PadCommanderWindow::Create(HINSTANCE hInst, PadCommanderCallbacks cb) {
     RegisterClassExW(&wc);
 
     m_hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
         PC_WND_CLASS,
         L"PadCommander",
         WS_POPUP,
         0, 0, 100, 100,
         nullptr, nullptr, hInst, this);
+    if (m_hwnd) m_surf.BindWindow(m_hwnd);
     return m_hwnd != nullptr;
 }
 
 void PadCommanderWindow::Destroy() {
+    SetAnimating(false);
     if (m_hwnd) {
-        KillTimer(m_hwnd, TIMER_COMMANDER_ANIM);
         DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
     }
-    ReleaseBackbuffer();
-    if (m_iconBmp) {
-        delete static_cast<Gdiplus::Bitmap*>(m_iconBmp);
-        m_iconBmp = nullptr;
-        m_iconPx  = 0;
-    }
-    m_visible    = false;
-    m_closing    = false;
-    m_animActive = false;
+    ReleaseFonts();
+    m_surf.Release();
+    m_visible = false;
+    m_closing = false;
 }
 
-void PadCommanderWindow::EnsureBackbuffer(int w, int h) {
-    if (w <= 0 || h <= 0) return;
-    if (m_memDC && m_hBmp && m_bufW == w && m_bufH == h) return;
-    ReleaseBackbuffer();
-
-    HDC hScreen = GetDC(nullptr);
-    m_memDC = CreateCompatibleDC(hScreen);
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth       = w;
-    bmi.bmiHeader.biHeight      = -h;
-    bmi.bmiHeader.biPlanes      = 1;
-    bmi.bmiHeader.biBitCount    = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    m_hBmp = CreateDIBSection(m_memDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (m_hBmp) {
-        m_oldBmp = SelectObject(m_memDC, m_hBmp);
-        m_bufW   = w;
-        m_bufH   = h;
-    }
-    ReleaseDC(nullptr, hScreen);
+void PadCommanderWindow::ReleaseFonts() {
+    SafeReleaseFmt(m_fmtTitle);
+    SafeReleaseFmt(m_fmtPath);
+    SafeReleaseFmt(m_fmtRow);
+    SafeReleaseFmt(m_fmtMeta);
+    SafeReleaseFmt(m_fmtBadge);
+    SafeReleaseFmt(m_fmtMenu);
+    m_fontScale = 0.0f;
 }
 
-void PadCommanderWindow::ReleaseBackbuffer() {
-    if (m_memDC) {
-        if (m_oldBmp) {
-            SelectObject(m_memDC, m_oldBmp);
-            m_oldBmp = nullptr;
-        }
-        if (m_hBmp) {
-            DeleteObject(m_hBmp);
-            m_hBmp = nullptr;
-        }
-        DeleteDC(m_memDC);
-        m_memDC = nullptr;
-    }
-    m_bufW = 0;
-    m_bufH = 0;
+void PadCommanderWindow::EnsureFonts() {
+    if (m_fmtTitle && std::fabs(m_fontScale - m_scale) < 0.005f) return;
+    ReleaseFonts();
+    auto& eng   = GpuEngine::Instance();
+    m_fontScale = m_scale;
+    m_fmtTitle = eng.CreateTextFormat(L"Segoe UI",           S(16.0f), DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+    m_fmtPath  = eng.CreateTextFormat(L"Microsoft YaHei UI", S(13.5f), DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+    m_fmtRow   = eng.CreateTextFormat(L"Microsoft YaHei UI", S(14.0f), DWRITE_FONT_WEIGHT_NORMAL,    DWRITE_TEXT_ALIGNMENT_LEADING);
+    m_fmtMeta  = eng.CreateTextFormat(L"Segoe UI",           S(12.0f), DWRITE_FONT_WEIGHT_NORMAL,    DWRITE_TEXT_ALIGNMENT_TRAILING);
+    m_fmtBadge = eng.CreateTextFormat(L"Microsoft YaHei UI", S(11.5f), DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    m_fmtMenu  = eng.CreateTextFormat(L"Microsoft YaHei UI", S(14.0f), DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
 }
 
-void PadCommanderWindow::EnsureCachedIcon(int pxSize) {
-    if (m_iconBmp && m_iconPx == pxSize) return;
-    if (m_iconBmp) {
-        delete static_cast<Gdiplus::Bitmap*>(m_iconBmp);
-        m_iconBmp = nullptr;
-    }
-    m_iconPx = pxSize;
-    HICON hIcon = static_cast<HICON>(LoadImageW(
-        m_hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, pxSize, pxSize, LR_DEFAULTCOLOR));
-    if (hIcon) {
-        m_iconBmp = Gdiplus::Bitmap::FromHICON(hIcon);
-        DestroyIcon(hIcon);
-    }
-}
-
-void PadCommanderWindow::StartAnimTimer() {
-    if (!m_hwnd) return;
-    if (!m_animActive) {
-        m_animActive = true;
+void PadCommanderWindow::SetAnimating(bool on) {
+    if (m_animating == on) return;
+    m_animating = on;
+    if (on) {
         m_clock.Reset();
-        SetTimer(m_hwnd, TIMER_COMMANDER_ANIM, 8, nullptr);
+        VsyncPacer::Instance().Acquire();
+    } else {
+        VsyncPacer::Instance().Release();
     }
+}
+
+void PadCommanderWindow::SetInitialPaths(const std::wstring& leftDir, const std::wstring& rightDir) {
+    m_initLeftDir  = leftDir;
+    m_initRightDir = rightDir;
+}
+
+void PadCommanderWindow::NotifyPathsChanged() {
+    if (m_cb.onPathsChanged) {
+        m_cb.onPathsChanged(m_panes[0].path, m_panes[1].path);
+    }
+}
+
+void PadCommanderWindow::EmitHaptic(HapticCue cue) {
+    if (m_cb.onHaptic) m_cb.onHaptic(cue);
 }
 
 void PadCommanderWindow::SyncPaneSprings(bool snap) {
@@ -332,59 +206,13 @@ void PadCommanderWindow::SyncPaneSprings(bool snap) {
     }
 }
 
-void PadCommanderWindow::OnAnimTick() {
-    if (!m_hwnd || !m_visible) return;
-    const float dt = m_clock.Tick();
-
-    bool moving = false;
-    if (m_closing) {
-        moving |= m_openSpring.Step(dt, 0.19f, 0.96f);
-        if (m_openSpring.value <= 0.025f) {
-            FinishHide();
-            return;
-        }
-    } else {
-        moving |= m_openSpring.Step(dt, 0.34f, 0.82f);
-    }
-
-    for (int i = 0; i < 2; ++i) {
-        moving |= m_scrollSpring[i].Step(dt, 0.25f, 0.88f);
-        moving |= m_selSpring[i].Step(dt, 0.20f, 0.82f);
-        moving |= m_paneFocus[i].Step(dt, 0.24f, 0.88f);
-        moving |= m_paneSlide[i].Step(dt, 0.23f, 0.86f);
-    }
-    moving |= m_menuSpring.Step(dt, 0.26f, 0.82f);
-    moving |= m_menuSelSpring.Step(dt, 0.20f, 0.82f);
-
-    RenderLayered();
-
-    if (!moving && !m_closing) {
-        KillTimer(m_hwnd, TIMER_COMMANDER_ANIM);
-        m_animActive = false;
-    }
-}
-
-void PadCommanderWindow::SetInitialPaths(const std::wstring& leftDir, const std::wstring& rightDir) {
-    m_initLeftDir  = leftDir;
-    m_initRightDir = rightDir;
-}
-
-void PadCommanderWindow::NotifyPathsChanged() {
-    if (m_cb.onPathsChanged) {
-        m_cb.onPathsChanged(m_panes[0].path, m_panes[1].path);
-    }
-}
-
-void PadCommanderWindow::EmitHaptic(HapticCue cue) {
-    if (m_cb.onHaptic) m_cb.onHaptic(cue);
-}
-
 void PadCommanderWindow::PositionOnActiveMonitor() {
     if (!m_hwnd) return;
     HWND fg = GetForegroundWindow();
     HMONITOR mon = fg ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
                       : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    m_dpi = GfxUtil::GetMonitorDpiCached(mon);
+    m_activeMon = mon;
+    m_dpi       = GpuEngine::GetMonitorDpi(mon);
 
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
@@ -395,22 +223,22 @@ void PadCommanderWindow::PositionOnActiveMonitor() {
     const float monH = static_cast<float>(area.bottom - area.top);
     float dpiScale   = static_cast<float>(m_dpi) / 96.0f;
 
-    float maxScaleW = (monW * 0.94f) / PC_LOGICAL_W;
-    float maxScaleH = (monH * 0.92f) / PC_LOGICAL_H;
-    m_scale = std::min(dpiScale, std::min(maxScaleW, maxScaleH));
-    if (m_scale < 0.65f) m_scale = 0.65f;
+    m_scale = std::min(dpiScale, std::min((monW * 0.94f) / PC_LOGICAL_W, (monH * 0.92f) / PC_LOGICAL_H));
+    if (m_scale < 0.68f) m_scale = 0.68f;
 
     const int w = Si(PC_LOGICAL_W);
     const int h = Si(PC_LOGICAL_H);
     const int x = area.left + ((area.right - area.left) - w) / 2;
     const int y = area.top  + ((area.bottom - area.top) - h) / 2;
+
+    m_surf.EnsureSize(w, h);
+    EnsureFonts();
     SetWindowPos(m_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
 }
 
 void PadCommanderWindow::Show() {
     if (!m_hwnd) return;
 
-    const bool wasClosing = m_closing;
     if (!m_visible) {
         PositionOnActiveMonitor();
         m_openSpring.Snap(0.0f);
@@ -424,6 +252,7 @@ void PadCommanderWindow::Show() {
     };
 
     if (!m_initialized) {
+        m_initialized = true;
         if (dirExists(m_initLeftDir)) LoadPaneDir(m_panes[0], m_initLeftDir);
         else                          LoadPaneRoot(m_panes[0]);
 
@@ -434,27 +263,19 @@ void PadCommanderWindow::Show() {
             if (!desk.empty()) LoadPaneDir(m_panes[1], desk);
             else               LoadPaneRoot(m_panes[1]);
         }
-        m_activePane  = 0;
-        m_initialized = true;
+        m_activePane = 0;
     } else {
         for (int i = 0; i < 2; ++i) {
             if (m_panes[i].path.empty()) LoadPaneRoot(m_panes[i]);
-            else {
-                int s = m_panes[i].selected;
-                int t = m_panes[i].scrollTop;
-                LoadPaneDir(m_panes[i], m_panes[i].path);
-                m_panes[i].selected  = s;
-                m_panes[i].scrollTop = t;
-                EnsureVisible(m_panes[i]);
-            }
+            else                         LoadPaneDir(m_panes[i], m_panes[i].path);
         }
     }
 
-    m_menuOpen  = false;
-    m_menuSel   = 0;
-    m_visible   = true;
-    m_closing   = false;
-    m_hover     = {-1, 0, -1};
+    m_menuOpen = false;
+    m_menuSel  = 0;
+    m_hover    = {-1, 0, -1};
+    m_visible  = true;
+    m_closing  = false;
 
     m_openSpring.target = 1.0f;
     m_menuSpring.Snap(0.0f);
@@ -463,12 +284,10 @@ void PadCommanderWindow::Show() {
     m_paneSlide[1].Snap(0.0f);
     SyncPaneSprings(true);
 
-    RenderLayered();
-    if (!wasClosing) {
-        ShowWindow(m_hwnd, SW_SHOW);
-    }
+    Render();
+    ShowWindow(m_hwnd, SW_SHOW);
     ForceForegroundWindow(m_hwnd);
-    StartAnimTimer();
+    SetAnimating(true);
 }
 
 void PadCommanderWindow::Hide() {
@@ -477,7 +296,7 @@ void PadCommanderWindow::Hide() {
     m_menuOpen          = false;
     m_menuSpring.target = 0.0f;
     m_openSpring.target = 0.0f;
-    StartAnimTimer();
+    SetAnimating(true);
 }
 
 void PadCommanderWindow::HideImmediate() {
@@ -486,16 +305,62 @@ void PadCommanderWindow::HideImmediate() {
 }
 
 void PadCommanderWindow::FinishHide() {
-    if (!m_hwnd) return;
-    const bool wasVisible = m_visible;
-    m_visible    = false;
-    m_closing    = false;
-    m_animActive = false;
-    m_menuOpen   = false;
-    KillTimer(m_hwnd, TIMER_COMMANDER_ANIM);
+    SetAnimating(false);
+    m_visible  = false;
+    m_closing  = false;
+    m_menuOpen = false;
+    m_hover    = {-1, 0, -1};
     ShowWindow(m_hwnd, SW_HIDE);
-    if (wasVisible && m_cb.onClosed) {
-        m_cb.onClosed();
+    if (m_cb.onClosed) m_cb.onClosed();
+}
+
+void PadCommanderWindow::RefreshIfOnDrives() {
+    if (!m_visible || m_closing) return;
+    bool changed = false;
+    for (int i = 0; i < 2; ++i) {
+        if (m_panes[i].path.empty()) {
+            LoadPaneRoot(m_panes[i]);
+            changed = true;
+        }
+    }
+    if (changed) {
+        SyncPaneSprings(false);
+        SetAnimating(true);
+    }
+}
+
+void PadCommanderWindow::StepAnimation() {
+    if (!m_animating || !m_visible) {
+        SetAnimating(false);
+        return;
+    }
+
+    const float dt = m_clock.Tick();
+    bool moving = false;
+
+    if (m_closing) {
+        moving |= m_openSpring.Step(dt, 0.17f, 0.96f);
+        if (m_openSpring.value <= 0.02f) {
+            FinishHide();
+            return;
+        }
+    } else {
+        moving |= m_openSpring.Step(dt, 0.30f, 0.80f);
+    }
+
+    for (int i = 0; i < 2; ++i) {
+        moving |= m_scrollSpring[i].Step(dt, 0.24f, 0.88f);
+        moving |= m_selSpring[i].Step(dt, 0.18f, 0.82f);
+        moving |= m_paneFocus[i].Step(dt, 0.22f, 0.88f);
+        moving |= m_paneSlide[i].Step(dt, 0.22f, 0.86f);
+    }
+    moving |= m_menuSpring.Step(dt, 0.24f, 0.82f);
+    moving |= m_menuSelSpring.Step(dt, 0.18f, 0.82f);
+
+    Render();
+
+    if (!moving && !m_closing) {
+        SetAnimating(false);
     }
 }
 
@@ -504,51 +369,45 @@ void PadCommanderWindow::LoadPaneRoot(Pane& pane, const std::wstring& selectPath
     pane.entries.clear();
     pane.marked.clear();
     pane.errorMsg.clear();
-    pane.selected  = 0;
-    pane.scrollTop = 0;
 
-    auto addKnown = [&](REFKNOWNFOLDERID id, const wchar_t* label) {
+    auto addKnown = [&](const wchar_t* label, REFKNOWNFOLDERID id) {
         std::wstring p = GetKnownFolderStr(id);
         if (!p.empty()) {
-            Entry e{};
-            e.kind     = EntryKind::Folder;
-            e.name     = label;
-            e.fullPath = p;
-            pane.entries.push_back(std::move(e));
+            pane.entries.push_back({EntryKind::Folder, label, p, L"快捷目录", -1.0f});
         }
     };
-    addKnown(FOLDERID_Desktop,   L"桌面");
-    addKnown(FOLDERID_Downloads, L"下载");
-    addKnown(FOLDERID_Documents, L"文档");
+    addKnown(L"桌面", FOLDERID_Desktop);
+    addKnown(L"下载", FOLDERID_Downloads);
+    addKnown(L"文档", FOLDERID_Documents);
 
     DWORD mask = GetLogicalDrives();
     for (int i = 0; i < 26; ++i) {
-        if (!(mask & (1u << i))) continue;
+        if ((mask & (1u << i)) == 0) continue;
         wchar_t root[4] = { static_cast<wchar_t>(L'A' + i), L':', L'\\', L'\0' };
-        UINT dt = GetDriveTypeW(root);
-        if (dt != DRIVE_FIXED && dt != DRIVE_REMOVABLE && dt != DRIVE_REMOTE) continue;
+        UINT dtype = GetDriveTypeW(root);
+        if (dtype == DRIVE_NO_ROOT_DIR || dtype == DRIVE_UNKNOWN) continue;
 
-        wchar_t vol[128]{};
-        GetVolumeInformationW(root, vol, static_cast<DWORD>(std::size(vol)),
+        wchar_t volName[128]{};
+        GetVolumeInformationW(root, volName, static_cast<DWORD>(std::size(volName)),
                               nullptr, nullptr, nullptr, nullptr, 0);
-        ULARGE_INTEGER freeAvail{}, totalBytes{}, totalFree{};
-        bool hasSpace = (GetDiskFreeSpaceExW(root, &freeAvail, &totalBytes, &totalFree) != FALSE);
 
-        Entry e{};
-        e.kind     = EntryKind::Drive;
-        e.fullPath = root;
-        e.name     = (vol[0] != L'\0')
-                   ? (std::wstring(vol) + L" (" + root[0] + L":)")
-                   : (L"本地磁盘 (" + std::wstring(1, root[0]) + L":)");
-        if (hasSpace && totalBytes.QuadPart > 0) {
-            e.meta = FormatSizeShort(freeAvail.QuadPart);
-            double used = static_cast<double>(totalBytes.QuadPart - freeAvail.QuadPart)
-                        / static_cast<double>(totalBytes.QuadPart);
-            e.usedFraction = static_cast<float>(std::max(0.0, std::min(1.0, used)));
+        std::wstring title = std::wstring(1, static_cast<wchar_t>(L'A' + i)) + L":";
+        if (volName[0] != L'\0') title += L"  " + std::wstring(volName);
+
+        std::wstring meta;
+        float usedFrac = -1.0f;
+        ULARGE_INTEGER freeBytes{}, totalBytes{}, totalFree{};
+        if (GetDiskFreeSpaceExW(root, &freeBytes, &totalBytes, &totalFree) && totalBytes.QuadPart > 0) {
+            meta = FormatSizeShort(freeBytes.QuadPart) + L" 可用";
+            const double used = static_cast<double>(totalBytes.QuadPart - freeBytes.QuadPart);
+            usedFrac = static_cast<float>(std::max(0.0, std::min(1.0, used / static_cast<double>(totalBytes.QuadPart))));
         }
-        pane.entries.push_back(std::move(e));
+
+        pane.entries.push_back({EntryKind::Drive, title, root, meta, usedFrac});
     }
 
+    pane.selected  = 0;
+    pane.scrollTop = 0;
     if (!selectPath.empty()) {
         for (int i = 0; i < static_cast<int>(pane.entries.size()); ++i) {
             if (_wcsicmp(pane.entries[i].fullPath.c_str(), selectPath.c_str()) == 0) {
@@ -565,48 +424,60 @@ void PadCommanderWindow::LoadPaneDir(Pane& pane, const std::wstring& dirPath, co
     pane.entries.clear();
     pane.marked.clear();
     pane.errorMsg.clear();
-    pane.selected  = 0;
-    pane.scrollTop = 0;
 
     std::wstring base = dirPath;
     if (!base.empty() && base.back() != L'\\' && base.back() != L'/') base += L'\\';
-    std::wstring pattern = base + L'*';
+    std::wstring pattern = base + L"*";
 
     WIN32_FIND_DATAW fd{};
-    HANDLE hFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+    HANDLE hFind = FindFirstFileExW(
+        pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
     if (hFind == INVALID_HANDLE_VALUE) {
-        pane.errorMsg = (GetLastError() == ERROR_ACCESS_DENIED) ? L"无访问权限" : L"空文件夹";
+        pane.errorMsg  = L"无法访问该目录";
+        pane.selected  = 0;
+        pane.scrollTop = 0;
         return;
     }
 
+    std::vector<Entry> dirs, exes, files;
     do {
-        const wchar_t* fn = fd.cFileName;
-        if (wcscmp(fn, L".") == 0 || wcscmp(fn, L"..") == 0) continue;
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) && (fd.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM)) {
-            continue;
-        }
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0) continue;
 
         Entry e{};
-        e.name     = fn;
-        e.fullPath = base + fn;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        e.name     = fd.cFileName;
+        e.fullPath = base + fd.cFileName;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
             e.kind = EntryKind::Folder;
+            dirs.push_back(std::move(e));
         } else {
             uint64_t sz = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
-            std::wstring ext = LowerExt(e.name);
-            e.kind = IsLaunchableExt(ext) ? EntryKind::Executable : EntryKind::File;
             e.meta = FormatSizeShort(sz);
+            if (IsLaunchableExt(LowerExt(e.name))) {
+                e.kind = EntryKind::Executable;
+                exes.push_back(std::move(e));
+            } else {
+                e.kind = EntryKind::File;
+                files.push_back(std::move(e));
+            }
         }
-        pane.entries.push_back(std::move(e));
     } while (FindNextFileW(hFind, &fd));
     FindClose(hFind);
 
-    // Folders -> Executables -> Files (natural numeric Explorer/Finder sorting)
-    std::sort(pane.entries.begin(), pane.entries.end(), [](const Entry& a, const Entry& b) {
-        if (a.kind != b.kind) return static_cast<int>(a.kind) < static_cast<int>(b.kind);
-        return GfxUtil::NaturalCompareW(a.name.c_str(), b.name.c_str()) < 0;
-    });
+    auto byName = [](const Entry& a, const Entry& b) {
+        return GpuEngine::NaturalCompareW(a.name.c_str(), b.name.c_str()) < 0;
+    };
+    std::sort(dirs.begin(),  dirs.end(),  byName);
+    std::sort(exes.begin(),  exes.end(),  byName);
+    std::sort(files.begin(), files.end(), byName);
 
+    pane.entries.reserve(dirs.size() + exes.size() + files.size());
+    for (auto& d : dirs)  pane.entries.push_back(std::move(d));
+    for (auto& x : exes)  pane.entries.push_back(std::move(x));
+    for (auto& f : files) pane.entries.push_back(std::move(f));
+
+    pane.selected  = 0;
+    pane.scrollTop = 0;
     if (!selectName.empty()) {
         for (int i = 0; i < static_cast<int>(pane.entries.size()); ++i) {
             if (_wcsicmp(pane.entries[i].name.c_str(), selectName.c_str()) == 0) {
@@ -620,190 +491,197 @@ void PadCommanderWindow::LoadPaneDir(Pane& pane, const std::wstring& dirPath, co
 
 void PadCommanderWindow::EnsureVisible(Pane& pane) {
     const int n = static_cast<int>(pane.entries.size());
-    if (n <= 0) {
-        pane.selected  = 0;
-        pane.scrollTop = 0;
-        return;
-    }
+    if (n <= 0) { pane.selected = 0; pane.scrollTop = 0; return; }
     pane.selected = std::max(0, std::min(n - 1, pane.selected));
-    const int maxScroll = std::max(0, n - PC_VISIBLE_ROWS);
     if (pane.selected < pane.scrollTop) pane.scrollTop = pane.selected;
     else if (pane.selected >= pane.scrollTop + PC_VISIBLE_ROWS) pane.scrollTop = pane.selected - PC_VISIBLE_ROWS + 1;
-    pane.scrollTop = std::max(0, std::min(maxScroll, pane.scrollTop));
+    pane.scrollTop = std::max(0, std::min(std::max(0, n - PC_VISIBLE_ROWS), pane.scrollTop));
 }
 
 void PadCommanderWindow::OpenSelected() {
     Pane& pane = m_panes[m_activePane];
-    if (pane.entries.empty()) return;
-    const Entry item = pane.entries[pane.selected];
+    if (pane.entries.empty() || pane.selected < 0 || pane.selected >= static_cast<int>(pane.entries.size())) return;
 
-    if (item.kind == EntryKind::Drive || item.kind == EntryKind::Folder) {
-        LoadPaneDir(pane, item.fullPath);
-        m_scrollSpring[m_activePane].Snap(static_cast<float>(pane.scrollTop));
-        m_selSpring[m_activePane].Snap(static_cast<float>(pane.selected));
-        // iOS UINavigationController push slide from right
-        m_paneSlide[m_activePane].Snap(26.0f);
+    const Entry e = pane.entries[pane.selected];
+    if (e.kind == EntryKind::Drive || e.kind == EntryKind::Folder) {
+        EmitHaptic(HapticCue::Tick);
+        LoadPaneDir(pane, e.fullPath);
+        m_paneSlide[m_activePane].Snap(1.0f);
         m_paneSlide[m_activePane].target = 0.0f;
+        SyncPaneSprings(true);
         NotifyPathsChanged();
-        EmitHaptic(HapticCue::Confirm);
-        StartAnimTimer();
+        SetAnimating(true);
         return;
     }
 
-    const bool isExe = (item.kind == EntryKind::Executable);
-    std::wstring workDir = ParentOf(item.fullPath);
+    EmitHaptic(HapticCue::Confirm);
+    std::wstring workDir = ParentOf(e.fullPath);
     HINSTANCE res = ShellExecuteW(
-        nullptr, L"open",
-        item.fullPath.c_str(),
-        nullptr,
-        workDir.empty() ? nullptr : workDir.c_str(),
-        SW_SHOWNORMAL);
-    const bool ok = (reinterpret_cast<INT_PTR>(res) > 32);
+        nullptr, L"open", e.fullPath.c_str(), nullptr,
+        workDir.empty() ? nullptr : workDir.c_str(), SW_SHOWNORMAL);
+    const bool ok = reinterpret_cast<INT_PTR>(res) > 32;
+    if (ok) HideImmediate();
+    if (m_cb.onLaunched) m_cb.onLaunched(e.name, e.fullPath, e.kind == EntryKind::Executable, ok);
+}
 
-    EmitHaptic(ok ? HapticCue::Confirm : HapticCue::Warning);
-    if (m_cb.onLaunched) m_cb.onLaunched(item.name, item.fullPath, isExe, ok);
-    HideImmediate();
+void PadCommanderWindow::GoParentInPane(int paneIdx) {
+    if (paneIdx < 0 || paneIdx > 1) return;
+    Pane& pane = m_panes[paneIdx];
+    if (pane.path.empty()) return;
+
+    EmitHaptic(HapticCue::Tick);
+    std::wstring prevFull = pane.path;
+    std::wstring prevLeaf = LeafOf(prevFull);
+    std::wstring parent   = ParentOf(prevFull);
+
+    if (parent.empty()) LoadPaneRoot(pane, prevFull);
+    else                LoadPaneDir(pane, parent, prevLeaf);
+
+    m_paneSlide[paneIdx].Snap(-1.0f);
+    m_paneSlide[paneIdx].target = 0.0f;
+    SyncPaneSprings(true);
+    NotifyPathsChanged();
+    SetAnimating(true);
 }
 
 void PadCommanderWindow::GoParentOrClose() {
-    Pane& pane = m_panes[m_activePane];
-    if (pane.path.empty()) {
+    if (m_menuOpen) {
+        EmitHaptic(HapticCue::Tick);
+        m_menuOpen          = false;
+        m_menuSpring.target = 0.0f;
+        SetAnimating(true);
+        return;
+    }
+    if (m_panes[m_activePane].path.empty()) {
         EmitHaptic(HapticCue::Tick);
         Hide();
         return;
     }
-    std::wstring prev   = pane.path;
-    std::wstring leaf   = LeafOf(pane.path);
-    std::wstring parent = ParentOf(pane.path);
-    if (parent.empty()) LoadPaneRoot(pane, prev);
-    else LoadPaneDir(pane, parent, leaf);
-    m_scrollSpring[m_activePane].Snap(static_cast<float>(pane.scrollTop));
-    m_selSpring[m_activePane].Snap(static_cast<float>(pane.selected));
-    // iOS UINavigationController pop slide from left
-    m_paneSlide[m_activePane].Snap(-26.0f);
-    m_paneSlide[m_activePane].target = 0.0f;
-    NotifyPathsChanged();
-    EmitHaptic(HapticCue::Tick);
-    StartAnimTimer();
+    GoParentInPane(m_activePane);
 }
 
 void PadCommanderWindow::ToggleMarkSelected() {
     Pane& pane = m_panes[m_activePane];
-    if (pane.entries.empty()) return;
-    const Entry& item = pane.entries[pane.selected];
-    if (item.kind == EntryKind::Drive) return;
-
-    auto it = pane.marked.find(item.fullPath);
-    if (it != pane.marked.end()) pane.marked.erase(it);
-    else pane.marked.insert(item.fullPath);
-
+    if (pane.path.empty() || pane.entries.empty()) return;
+    const std::wstring& fp = pane.entries[pane.selected].fullPath;
+    if (pane.marked.count(fp)) pane.marked.erase(fp);
+    else                       pane.marked.insert(fp);
     if (pane.selected + 1 < static_cast<int>(pane.entries.size())) {
-        pane.selected++;
+        ++pane.selected;
         EnsureVisible(pane);
     }
     EmitHaptic(HapticCue::Tick);
     SyncPaneSprings(false);
-    StartAnimTimer();
+    SetAnimating(true);
 }
 
 std::vector<std::wstring> PadCommanderWindow::GatherTargetPaths(const Pane& pane) const {
+    std::vector<std::wstring> out;
+    if (pane.path.empty()) return out;
     if (!pane.marked.empty()) {
-        return std::vector<std::wstring>(pane.marked.begin(), pane.marked.end());
+        out.assign(pane.marked.begin(), pane.marked.end());
+    } else if (!pane.entries.empty() && pane.selected >= 0 && pane.selected < static_cast<int>(pane.entries.size())) {
+        out.push_back(pane.entries[pane.selected].fullPath);
     }
-    if (!pane.entries.empty() && pane.selected >= 0 && pane.selected < static_cast<int>(pane.entries.size())) {
-        const Entry& e = pane.entries[pane.selected];
-        if (e.kind != EntryKind::Drive) return { e.fullPath };
-    }
-    return {};
+    return out;
 }
 
 void PadCommanderWindow::ExecuteMenuAction(int idx) {
     m_menuOpen          = false;
     m_menuSpring.target = 0.0f;
-    Pane& src           = m_panes[m_activePane];
-    Pane& dst           = m_panes[1 - m_activePane];
+
+    Pane& src = m_panes[m_activePane];
+    Pane& dst = m_panes[1 - m_activePane];
+
+    auto toast = [&](const std::wstring& title, bool err = false) {
+        if (m_cb.onStatusToast) m_cb.onStatusToast(title, err);
+    };
 
     switch (idx) {
         case PA_COPY:
         case PA_MOVE: {
-            auto paths = GatherTargetPaths(src);
-            if (paths.empty() || dst.path.empty()) {
+            auto files = GatherTargetPaths(src);
+            if (files.empty() || dst.path.empty()) {
                 EmitHaptic(HapticCue::Warning);
-                if (m_cb.onStatusToast) m_cb.onStatusToast(L"请先在另一侧打开目标文件夹", true);
-                break;
-            }
-            bool ok = RunShellFileOp(idx == PA_COPY ? FO_COPY : FO_MOVE, paths, dst.path, false);
-            EmitHaptic(ok ? HapticCue::Confirm : HapticCue::Warning);
-            if (ok) {
-                if (!src.path.empty()) LoadPaneDir(src, src.path);
-                if (!dst.path.empty()) LoadPaneDir(dst, dst.path);
+                toast(dst.path.empty() ? L"另一侧请先进入文件夹" : L"未选中文件", true);
+            } else {
+                const bool isMove = (idx == PA_MOVE);
+                bool ok = RunShellFileOp(isMove ? FO_MOVE : FO_COPY, files, dst.path, true);
+                EmitHaptic(ok ? HapticCue::Confirm : HapticCue::Warning);
+                toast(ok ? (isMove ? L"已移动" : L"已复制") : (isMove ? L"移动失败" : L"复制失败"), !ok);
+                LoadPaneDir(src, src.path);
+                LoadPaneDir(dst, dst.path);
                 SyncPaneSprings(true);
-                if (m_cb.onStatusToast) m_cb.onStatusToast(idx == PA_COPY ? L"复制完成" : L"移动完成", false);
-            } else if (m_cb.onStatusToast) {
-                m_cb.onStatusToast(idx == PA_COPY ? L"复制失败" : L"移动失败", true);
             }
             break;
         }
         case PA_DELETE: {
-            auto paths = GatherTargetPaths(src);
-            if (paths.empty()) break;
-            bool ok = RunShellFileOp(FO_DELETE, paths, L"", true);
-            EmitHaptic(HapticCue::Warning);
-            if (ok) {
-                if (!src.path.empty()) LoadPaneDir(src, src.path);
+            auto files = GatherTargetPaths(src);
+            if (files.empty()) {
+                EmitHaptic(HapticCue::Warning);
+                toast(L"未选中文件", true);
+            } else {
+                bool ok = RunShellFileOp(FO_DELETE, files, L"", true);
+                EmitHaptic(ok ? HapticCue::Confirm : HapticCue::Warning);
+                toast(ok ? L"已移入回收站" : L"删除失败", !ok);
+                LoadPaneDir(src, src.path);
                 SyncPaneSprings(true);
-                if (m_cb.onStatusToast) m_cb.onStatusToast(L"已移至回收站", false);
-            } else if (m_cb.onStatusToast) {
-                m_cb.onStatusToast(L"删除失败", true);
             }
             break;
         }
         case PA_MKDIR: {
-            if (src.path.empty()) break;
-            std::wstring base = src.path;
-            if (base.back() != L'\\' && base.back() != L'/') base += L'\\';
-            std::wstring name = L"新建文件夹";
-            std::wstring full = base + name;
-            for (int n = 2; GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES && n < 100; ++n) {
-                name = L"新建文件夹 (" + std::to_wstring(n) + L")";
-                full = base + name;
-            }
-            if (CreateDirectoryW(full.c_str(), nullptr)) {
-                LoadPaneDir(src, src.path, name);
-                SyncPaneSprings(true);
-                EmitHaptic(HapticCue::Confirm);
-                if (m_cb.onStatusToast) m_cb.onStatusToast(L"已创建：" + name, false);
+            if (src.path.empty()) {
+                EmitHaptic(HapticCue::Warning);
+                toast(L"请先进入目录", true);
+            } else {
+                std::wstring base = src.path;
+                if (base.back() != L'\\') base += L'\\';
+                std::wstring createdName;
+                for (int n = 1; n <= 99; ++n) {
+                    std::wstring nm = (n == 1) ? L"新建文件夹" : (L"新建文件夹 " + std::to_wstring(n));
+                    if (CreateDirectoryW((base + nm).c_str(), nullptr)) {
+                        createdName = nm;
+                        break;
+                    }
+                }
+                if (!createdName.empty()) {
+                    EmitHaptic(HapticCue::Confirm);
+                    LoadPaneDir(src, src.path, createdName);
+                    SyncPaneSprings(true);
+                    toast(L"已新建文件夹");
+                } else {
+                    EmitHaptic(HapticCue::Warning);
+                    toast(L"新建文件夹失败", true);
+                }
             }
             break;
         }
         case PA_DRIVES:
-            LoadPaneRoot(src);
-            SyncPaneSprings(true);
-            m_paneSlide[m_activePane].Snap(-22.0f);
-            m_paneSlide[m_activePane].target = 0.0f;
-            NotifyPathsChanged();
             EmitHaptic(HapticCue::Tick);
+            LoadPaneRoot(src);
+            m_paneSlide[m_activePane].Snap(-1.0f);
+            m_paneSlide[m_activePane].target = 0.0f;
+            SyncPaneSprings(true);
+            NotifyPathsChanged();
             break;
         case PA_REFRESH:
-            for (int i = 0; i < 2; ++i) {
-                if (m_panes[i].path.empty()) LoadPaneRoot(m_panes[i]);
-                else LoadPaneDir(m_panes[i], m_panes[i].path);
-            }
-            SyncPaneSprings(true);
             EmitHaptic(HapticCue::Tick);
+            if (src.path.empty()) LoadPaneRoot(src);
+            else                  LoadPaneDir(src, src.path);
+            if (dst.path.empty()) LoadPaneRoot(dst);
+            else                  LoadPaneDir(dst, dst.path);
+            SyncPaneSprings(true);
             break;
         case PA_CLOSE:
             EmitHaptic(HapticCue::Tick);
             Hide();
             return;
-        default:
-            break;
     }
-    StartAnimTimer();
+    SetAnimating(true);
 }
 
 void PadCommanderWindow::HandleNav(OverlayNavKey key) {
-    if (!IsVisible()) return;
+    if (!m_visible || m_closing) return;
 
     if (m_menuOpen) {
         switch (key) {
@@ -811,26 +689,25 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
                 m_menuSel = (m_menuSel - 1 + PA_COUNT) % PA_COUNT;
                 m_menuSelSpring.target = static_cast<float>(m_menuSel);
                 EmitHaptic(HapticCue::Tick);
-                StartAnimTimer();
+                SetAnimating(true);
                 break;
             case OVNAV_DOWN:
                 m_menuSel = (m_menuSel + 1) % PA_COUNT;
                 m_menuSelSpring.target = static_cast<float>(m_menuSel);
                 EmitHaptic(HapticCue::Tick);
-                StartAnimTimer();
+                SetAnimating(true);
                 break;
             case OVNAV_A:
                 ExecuteMenuAction(m_menuSel);
                 break;
             case OVNAV_B:
             case OVNAV_Y:
-                m_menuOpen = false;
-                m_menuSpring.target = 0.0f;
                 EmitHaptic(HapticCue::Tick);
-                StartAnimTimer();
+                m_menuOpen          = false;
+                m_menuSpring.target = 0.0f;
+                SetAnimating(true);
                 break;
-            default:
-                break;
+            default: break;
         }
         return;
     }
@@ -838,21 +715,21 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
     Pane& pane = m_panes[m_activePane];
     switch (key) {
         case OVNAV_UP:
-            if (!pane.entries.empty() && pane.selected > 0) {
-                pane.selected--;
+            if (!pane.entries.empty()) {
+                pane.selected = (pane.selected - 1 + static_cast<int>(pane.entries.size())) % static_cast<int>(pane.entries.size());
                 EnsureVisible(pane);
                 EmitHaptic(HapticCue::Tick);
                 SyncPaneSprings(false);
-                StartAnimTimer();
+                SetAnimating(true);
             }
             break;
         case OVNAV_DOWN:
-            if (!pane.entries.empty() && pane.selected + 1 < static_cast<int>(pane.entries.size())) {
-                pane.selected++;
+            if (!pane.entries.empty()) {
+                pane.selected = (pane.selected + 1) % static_cast<int>(pane.entries.size());
                 EnsureVisible(pane);
                 EmitHaptic(HapticCue::Tick);
                 SyncPaneSprings(false);
-                StartAnimTimer();
+                SetAnimating(true);
             }
             break;
         case OVNAV_LEFT:
@@ -860,7 +737,7 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
                 m_activePane = 0;
                 EmitHaptic(HapticCue::Tick);
                 SyncPaneSprings(false);
-                StartAnimTimer();
+                SetAnimating(true);
             }
             break;
         case OVNAV_RIGHT:
@@ -868,46 +745,28 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
                 m_activePane = 1;
                 EmitHaptic(HapticCue::Tick);
                 SyncPaneSprings(false);
-                StartAnimTimer();
+                SetAnimating(true);
             }
             break;
         case OVNAV_LB:
-            if (!pane.entries.empty()) {
-                pane.selected = std::max(0, pane.selected - PC_VISIBLE_ROWS);
-                EnsureVisible(pane);
-                EmitHaptic(HapticCue::Tick);
-                SyncPaneSprings(false);
-                StartAnimTimer();
-            }
-            break;
         case OVNAV_RB:
-            if (!pane.entries.empty()) {
-                pane.selected = std::min(static_cast<int>(pane.entries.size()) - 1, pane.selected + PC_VISIBLE_ROWS);
-                EnsureVisible(pane);
-                EmitHaptic(HapticCue::Tick);
-                SyncPaneSprings(false);
-                StartAnimTimer();
-            }
+            m_activePane = 1 - m_activePane;
+            EmitHaptic(HapticCue::Tick);
+            SyncPaneSprings(false);
+            SetAnimating(true);
             break;
-        case OVNAV_A:
-            OpenSelected();
-            break;
-        case OVNAV_B:
-            GoParentOrClose();
-            break;
-        case OVNAV_X:
-            ToggleMarkSelected();
-            break;
+        case OVNAV_A: OpenSelected(); break;
+        case OVNAV_B: GoParentOrClose(); break;
+        case OVNAV_X: ToggleMarkSelected(); break;
         case OVNAV_Y:
-            m_menuOpen = true;
-            m_menuSel  = 0;
-            m_menuSelSpring.Snap(0.0f);
+            EmitHaptic(HapticCue::Tick);
+            m_menuOpen          = true;
+            m_menuSel           = 0;
             m_menuSpring.target = 1.0f;
-            EmitHaptic(HapticCue::Confirm);
-            StartAnimTimer();
+            m_menuSelSpring.Snap(0.0f);
+            SetAnimating(true);
             break;
-        default:
-            break;
+        default: break;
     }
 }
 
@@ -920,8 +779,13 @@ PadCommanderWindow::HitTarget PadCommanderWindow::HitTest(int x, int y) const {
         return {-1, 0, -1};
     }
     if (PtInRect(&m_closeRect, pt)) return {0, 0, 0};
-    for (const auto& rh : m_rowHits) {
-        if (PtInRect(&rh.rc, pt)) return {1, rh.pane, rh.idx};
+    for (int p = 0; p < 2; ++p) {
+        if (!m_panes[p].path.empty() && PtInRect(&m_backRects[p], pt)) {
+            return {3, p, 0};
+        }
+    }
+    for (const auto& r : m_rowHits) {
+        if (PtInRect(&r.rc, pt)) return {1, r.pane, r.idx};
     }
     return {-1, 0, -1};
 }
@@ -942,32 +806,27 @@ LRESULT CALLBACK PadCommanderWindow::WndProcStatic(HWND hwnd, UINT msg, WPARAM w
 
 LRESULT PadCommanderWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
-        case WM_KEYDOWN:
-            switch (wParam) {
-                case VK_UP:     HandleNav(OVNAV_UP);    return 0;
-                case VK_DOWN:   HandleNav(OVNAV_DOWN);  return 0;
-                case VK_LEFT:   HandleNav(OVNAV_LEFT);  return 0;
-                case VK_RIGHT:  HandleNav(OVNAV_RIGHT); return 0;
-                case VK_TAB:
-                    m_activePane = 1 - m_activePane;
-                    SyncPaneSprings(false);
-                    StartAnimTimer();
-                    return 0;
-                case VK_PRIOR:  HandleNav(OVNAV_LB);    return 0;
-                case VK_NEXT:   HandleNav(OVNAV_RB);    return 0;
-                case VK_RETURN: HandleNav(OVNAV_A);     return 0;
-                case VK_BACK:   HandleNav(OVNAV_B);     return 0;
-                case VK_ESCAPE:
-                    if (m_menuOpen) { m_menuOpen = false; m_menuSpring.target = 0.0f; StartAnimTimer(); }
-                    else Hide();
-                    return 0;
-                case VK_SPACE:  HandleNav(OVNAV_X);     return 0;
-                case VK_F9:     HandleNav(OVNAV_Y);     return 0;
+        case WM_NCHITTEST: {
+            POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(m_hwnd, &pt);
+            const int px = Si(PC_PAD);
+            const int py = Si(PC_PAD);
+            if (pt.x < px || pt.x > px + Si(PC_PANEL_W) ||
+                pt.y < py || pt.y > py + Si(PC_PANEL_H)) {
+                return HTTRANSPARENT;
             }
-            break;
+            return HTCLIENT;
+        }
+
+        case WM_PAINT:
+            ValidateRect(m_hwnd, nullptr);
+            if (m_visible) Render();
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            return 0;
 
         case WM_MOUSEMOVE: {
-            if (!IsVisible()) return 0;
             if (!m_tracking) {
                 TRACKMOUSEEVENT tme{};
                 tme.cbSize    = sizeof(tme);
@@ -976,16 +835,14 @@ LRESULT PadCommanderWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
                 TrackMouseEvent(&tme);
                 m_tracking = true;
             }
-            HitTarget h = HitTest(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            HitTarget h = HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             if (h.kind != m_hover.kind || h.pane != m_hover.pane || h.idx != m_hover.idx) {
                 m_hover = h;
-                if (h.kind == 2) {
-                    m_menuSel = h.idx;
+                if (h.kind == 2 && h.idx >= 0) {
+                    m_menuSel              = h.idx;
                     m_menuSelSpring.target = static_cast<float>(h.idx);
-                    StartAnimTimer();
-                } else {
-                    RenderLayered();
                 }
+                SetAnimating(true);
             }
             return 0;
         }
@@ -994,405 +851,396 @@ LRESULT PadCommanderWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
             m_tracking = false;
             if (m_hover.kind != -1) {
                 m_hover = {-1, 0, -1};
-                if (IsVisible()) RenderLayered();
+                SetAnimating(true);
             }
             return 0;
 
         case WM_LBUTTONUP: {
-            if (!IsVisible()) return 0;
-            HitTarget h = HitTest(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            HitTarget h = HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            if (m_menuOpen) {
+                if (h.kind == 2 && h.idx >= 0) ExecuteMenuAction(h.idx);
+                else {
+                    m_menuOpen          = false;
+                    m_menuSpring.target = 0.0f;
+                    SetAnimating(true);
+                }
+                return 0;
+            }
             if (h.kind == 0) {
+                EmitHaptic(HapticCue::Tick);
                 Hide();
-            } else if (h.kind == 2) {
-                ExecuteMenuAction(h.idx);
-            } else if (h.kind == 1) {
-                if (m_activePane == h.pane && m_panes[h.pane].selected == h.idx) {
+                return 0;
+            }
+            if (h.kind == 3) {
+                m_activePane = h.pane;
+                GoParentInPane(h.pane);
+                return 0;
+            }
+            if (h.kind == 1) {
+                const bool alreadySelected = (m_activePane == h.pane && m_panes[h.pane].selected == h.idx);
+                m_activePane = h.pane;
+                m_panes[h.pane].selected = h.idx;
+                EnsureVisible(m_panes[h.pane]);
+                SyncPaneSprings(false);
+                if (alreadySelected) {
                     OpenSelected();
                 } else {
-                    m_activePane = h.pane;
-                    m_panes[h.pane].selected = h.idx;
-                    EnsureVisible(m_panes[h.pane]);
-                    SyncPaneSprings(false);
-                    StartAnimTimer();
+                    EmitHaptic(HapticCue::Tick);
+                    SetAnimating(true);
                 }
-            } else if (m_menuOpen) {
-                m_menuOpen = false;
-                m_menuSpring.target = 0.0f;
-                StartAnimTimer();
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONDBLCLK: {
+            if (m_menuOpen) return 0;
+            HitTarget h = HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            if (h.kind == 1) {
+                m_activePane = h.pane;
+                m_panes[h.pane].selected = h.idx;
+                EnsureVisible(m_panes[h.pane]);
+                SyncPaneSprings(false);
+                OpenSelected();
             }
             return 0;
         }
 
         case WM_RBUTTONUP:
-            if (!IsVisible()) return 0;
-            if (m_menuOpen) { m_menuOpen = false; m_menuSpring.target = 0.0f; StartAnimTimer(); }
-            else GoParentOrClose();
+            GoParentOrClose();
             return 0;
 
         case WM_MOUSEWHEEL: {
-            if (IsVisible() && !m_menuOpen) {
-                short delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                Pane& pane  = m_panes[m_activePane];
-                int maxScr  = std::max(0, static_cast<int>(pane.entries.size()) - PC_VISIBLE_ROWS);
-                int next    = std::max(0, std::min(maxScr, pane.scrollTop + (delta > 0 ? -3 : 3)));
-                if (next != pane.scrollTop) {
-                    pane.scrollTop = next;
-                    SyncPaneSprings(false);
-                    StartAnimTimer();
-                }
-            }
+            if (m_menuOpen) return 0;
+            POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(m_hwnd, &pt);
+            int targetPane = m_activePane;
+            if (PtInRect(&m_paneRects[0], pt))      targetPane = 0;
+            else if (PtInRect(&m_paneRects[1], pt)) targetPane = 1;
+
+            Pane& p = m_panes[targetPane];
+            const int maxScroll = std::max(0, static_cast<int>(p.entries.size()) - PC_VISIBLE_ROWS);
+            const short delta   = GET_WHEEL_DELTA_WPARAM(wParam);
+            p.scrollTop = std::max(0, std::min(maxScroll, p.scrollTop + (delta > 0 ? -3 : 3)));
+            SyncPaneSprings(false);
+            SetAnimating(true);
             return 0;
         }
 
-        case WM_SETCURSOR:
-            if (LOWORD(lParam) == HTCLIENT) {
-                POINT pt{};
-                GetCursorPos(&pt);
-                ScreenToClient(m_hwnd, &pt);
-                SetCursor(LoadCursorW(nullptr, HitTest(pt.x, pt.y).kind >= 0 ? IDC_HAND : IDC_ARROW));
-                return TRUE;
-            }
-            break;
-
-        case WM_TIMER:
-            if (wParam == TIMER_COMMANDER_ANIM) {
-                OnAnimTick();
-                return 0;
+        case WM_KEYDOWN:
+            switch (wParam) {
+                case VK_UP:     HandleNav(OVNAV_UP);    return 0;
+                case VK_DOWN:   HandleNav(OVNAV_DOWN);  return 0;
+                case VK_LEFT:   HandleNav(OVNAV_LEFT);  return 0;
+                case VK_RIGHT:  HandleNav(OVNAV_RIGHT); return 0;
+                case VK_TAB:    HandleNav(OVNAV_RB);    return 0;
+                case VK_RETURN: HandleNav(OVNAV_A);     return 0;
+                case VK_BACK:
+                case VK_ESCAPE: HandleNav(OVNAV_B);     return 0;
+                case VK_SPACE:  HandleNav(OVNAV_X);     return 0;
+                case 'M':       HandleNav(OVNAV_Y);     return 0;
             }
             break;
     }
     return DefWindowProcW(m_hwnd, msg, wParam, lParam);
 }
 
-void PadCommanderWindow::RenderLayered() {
-    if (!m_hwnd) return;
+void PadCommanderWindow::Render() {
+    auto* dc = m_surf.BeginDraw();
+    if (!dc) return;
 
-    const int W = Si(PC_LOGICAL_W);
-    const int H = Si(PC_LOGICAL_H);
-    if (W <= 0 || H <= 0) return;
-
-    EnsureBackbuffer(W, H);
-    if (!m_memDC || !m_hBmp) return;
-
-    HDC hScreen = GetDC(nullptr);
-    m_rowHits.clear();
-
+    const int bufW = m_surf.Width();
+    const int bufH = m_surf.Height();
     const float openP = m_openSpring.value;
     const float alpha = std::max(0.0f, std::min(1.0f, openP * 1.18f));
-    const auto& sh    = GfxUtil::Shared();
+    if (alpha <= 0.01f) {
+        m_surf.EndDraw();
+        return;
+    }
 
-    {
-        Gdiplus::Graphics g(m_memDC);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-        g.Clear(Gdiplus::Color(0, 0, 0, 0));
+    const float sc     = 0.945f + 0.055f * openP;
+    const float slideY = (1.0f - openP) * S(18.0f);
+    const float cx     = static_cast<float>(bufW) * 0.5f;
+    const float cy     = static_cast<float>(bufH) * 0.5f;
 
-        const float px = S(PC_PAD);
-        const float py = S(PC_PAD);
-        const float pw = S(PC_PANEL_W);
-        const float ph = S(PC_PANEL_H);
-        const float pr = S(24);
+    dc->SetTransform(
+        D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(cx, cy)) *
+        D2D1::Matrix3x2F::Translation(0.0f, slideY));
 
-        const float sheetScale = 0.92f + 0.08f * openP;
-        const float slideY     = (1.0f - openP) * S(22.0f);
-        const float pivotX     = px + pw * 0.5f;
-        const float pivotY     = py + ph * 0.5f;
-        g.TranslateTransform(pivotX, pivotY + slideY);
-        g.ScaleTransform(sheetScale, sheetScale);
-        g.TranslateTransform(-pivotX, -pivotY);
+    const float px = S(PC_PAD);
+    const float py = S(PC_PAD);
+    const float pw = S(PC_PANEL_W);
+    const float ph = S(PC_PANEL_H);
+    const float pr = S(26.0f);
 
-        // Crisp 3-pass ambient + contact drop shadow
-        for (int i = 3; i >= 1; --i) {
-            float spread = S(static_cast<float>(i) * 4.8f);
-            float yOff   = S(static_cast<float>(i) * 2.1f);
-            BYTE  sa     = static_cast<BYTE>(15 + (4 - i) * 11);
-            Gdiplus::SolidBrush shB(Gdiplus::Color(sa, 0, 0, 0));
-            PcFillRoundRect(g, shB, px - spread * 0.5f, py - spread * 0.15f + yOff,
-                            pw + spread, ph + spread * 0.75f, pr + spread * 0.35f);
-        }
+    Gfx::DrawGlassPanel(dc, m_surf, px, py, pw, ph, pr, m_scale, false);
 
-        Gdiplus::LinearGradientBrush bgGrad(
-            Gdiplus::PointF(px, py), Gdiplus::PointF(px, py + ph), PC_BG_TOP, PC_BG_BOT);
-        PcFillRoundRect(g, bgGrad, px, py, pw, ph, pr);
-        Gdiplus::Pen outerPen(PC_BORDER, S(1.1f));
-        PcDrawRoundRect(g, outerPen, px, py, pw, ph, pr);
+    // Header
+    const float hdrY = py + S(16.0f);
+    const float hdrH = S(34.0f);
+    if (auto* ico = m_surf.GetAppIcon(m_hInst, Si(24.0f))) {
+        const float ix = px + S(22.0f);
+        const float iy = hdrY + (hdrH - S(24.0f)) * 0.5f;
+        dc->DrawBitmap(ico, D2D1::RectF(ix, iy, ix + S(24.0f), iy + S(24.0f)), alpha);
+    }
+    Gfx::DrawTextStr(dc, m_surf, L"PadCommander", m_fmtTitle,
+                     px + S(54.0f), hdrY, S(240.0f), hdrH, Theme::WithAlpha(Theme::TextPri, alpha));
 
-        Gdiplus::LinearGradientBrush rimGrad(
-            Gdiplus::PointF(px, py), Gdiplus::PointF(px, py + ph * 0.35f), PC_RIM_TOP, PC_RIM_BOT);
-        Gdiplus::Pen rimPen(&rimGrad, S(1.0f));
-        PcDrawRoundRect(g, rimPen, px + S(1.0f), py + S(1.0f), pw - S(2.0f), ph - S(2.0f), pr - S(1.0f));
+    // Close X button
+    const float cSz = S(32.0f);
+    const float cX  = px + pw - S(22.0f) - cSz;
+    const float cY  = hdrY + (hdrH - cSz) * 0.5f;
+    m_closeRect = {
+        static_cast<LONG>(cX), static_cast<LONG>(cY),
+        static_cast<LONG>(cX + cSz), static_cast<LONG>(cY + cSz)
+    };
+    const bool closeHov = (m_hover.kind == 0);
+    Gfx::FillRR(dc, m_surf, cX, cY, cSz, cSz, cSz * 0.5f,
+                Theme::Rgba(255, 255, 255, (closeHov ? 0.14f : 0.055f) * alpha));
+    Gfx::Icons::CloseX(dc, m_surf, cX + cSz * 0.5f, cY + cSz * 0.5f, S(13.0f),
+                       Theme::WithAlpha(closeHov ? Theme::TextPri : Theme::TextSec, alpha));
 
-        Gdiplus::Font fTitle   (&sh.uiFamily, S(19.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fPaneHdr (&sh.uiFamily, S(14.5f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fItem    (&sh.uiFamily, S(16.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font fItemBold(&sh.uiFamily, S(16.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fMeta    (&sh.uiFamily, S(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font fMenu    (&sh.uiFamily, S(16.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
+    dc->DrawLine(D2D1::Point2F(px + S(22.0f), py + S(58.0f)),
+                 D2D1::Point2F(px + pw - S(22.0f), py + S(58.0f)),
+                 m_surf.Brush(Theme::WithAlpha(Theme::Divider, alpha)), S(1.0f));
 
-        Gdiplus::SolidBrush priBrush(PC_TEXT_PRI);
-        Gdiplus::SolidBrush secBrush(PC_TEXT_SEC);
-        Gdiplus::SolidBrush mutedBrush(PC_TEXT_MUTED);
-        Gdiplus::SolidBrush greenBrush(PC_GREEN);
+    // Dual Glass Panes
+    m_rowHits.clear();
+    const float gap   = S(14.0f);
+    const float paneY = py + S(70.0f);
+    const float paneH = ph - S(88.0f);
+    const float paneW = (pw - S(44.0f) - gap) * 0.5f;
+    const float paneR = S(18.0f);
 
-        const float padX  = S(24);
-        const float hdrY  = py + S(18);
-        const float iconS = S(28);
-        EnsureCachedIcon(std::max(16, static_cast<int>(iconS + 0.5f)));
-        if (m_iconBmp) {
-            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-            g.DrawImage(static_cast<Gdiplus::Bitmap*>(m_iconBmp), px + padX, hdrY, iconS, iconS);
-        }
-        g.DrawString(L"PadCommander", -1, &fTitle,
-                     Gdiplus::RectF(px + padX + S(40), hdrY - S(2), S(260), S(32)), &sh.sfLeft, &priBrush);
+    for (int p = 0; p < 2; ++p) {
+        const Pane& pane = m_panes[p];
+        const float foc  = std::max(0.0f, std::min(1.0f, m_paneFocus[p].value));
+        const float lx   = px + S(22.0f) + p * (paneW + gap);
+        m_paneRects[p] = {
+            static_cast<LONG>(lx), static_cast<LONG>(paneY),
+            static_cast<LONG>(lx + paneW), static_cast<LONG>(paneY + paneH)
+        };
 
-        const float clsS = S(34);
-        const float clsX = px + pw - padX - clsS;
-        const float clsY = hdrY - S(3);
-        m_closeRect = { static_cast<LONG>(clsX), static_cast<LONG>(clsY),
-                        static_cast<LONG>(clsX + clsS), static_cast<LONG>(clsY + clsS) };
-        if (m_hover.kind == 0) {
-            Gdiplus::SolidBrush hb(PC_ROW_HOV);
-            PcFillRoundRect(g, hb, clsX, clsY, clsS, clsS, S(10));
-        }
-        Gdiplus::Pen clsPen(m_hover.kind == 0 ? PC_TEXT_PRI : PC_TEXT_SEC, S(1.8f));
-        clsPen.SetStartCap(Gdiplus::LineCapRound);
-        clsPen.SetEndCap(Gdiplus::LineCapRound);
-        float ccx = clsX + clsS * 0.5f, ccy = clsY + clsS * 0.5f, crd = S(5.5f);
-        g.DrawLine(&clsPen, ccx - crd, ccy - crd, ccx + crd, ccy + crd);
-        g.DrawLine(&clsPen, ccx + crd, ccy - crd, ccx - crd, ccy + crd);
+        // Subtle glass pane card — slightly elevated border when active, zero garish glow
+        const D2D1_COLOR_F pBorder = Theme::Lerp(Theme::Rgba(255, 255, 255, 0.065f),
+                                                 Theme::Rgba(255, 255, 255, 0.17f), foc);
+        Gfx::DrawGlassCard(dc, m_surf, lx, paneY, paneW, paneH, paneR, Theme::WithAlpha(pBorder, pBorder.a * alpha), S(1.0f));
 
-        const float panesTop = py + S(66);
-        const float panesH   = ph - S(90);
-        const float paneGap  = S(16);
-        const float paneW    = (pw - padX * 2.0f - paneGap) * 0.5f;
-        const float paneR    = S(18);
-
-        for (int p = 0; p < 2; ++p) {
-            const float x     = px + padX + p * (paneW + paneGap);
-            const Pane& pane  = m_panes[p];
-            const float focus = std::max(0.0f, std::min(1.0f, m_paneFocus[p].value));
-            const bool active = (p == m_activePane);
-
-            Gdiplus::SolidBrush pb(PC_PANE_BG);
-            PcFillRoundRect(g, pb, x, panesTop, paneW, panesH, paneR);
-
-            Gdiplus::Color paneBorderCol = PcLerpColor(PC_BORDER, PC_GREEN, focus);
-            Gdiplus::Pen pp(paneBorderCol, S(1.0f + 0.65f * focus));
-            PcDrawRoundRect(g, pp, x, panesTop, paneW, panesH, paneR);
-
-            const float hdrH = S(46);
-            std::wstring hdrText = pane.path.empty() ? L"此电脑" : pane.path;
-            Gdiplus::SolidBrush hdrBrush(PcLerpColor(PC_TEXT_SEC, PC_TEXT_PRI, focus));
-            g.DrawString(hdrText.c_str(), -1, &fPaneHdr,
-                         Gdiplus::RectF(x + S(16), panesTop, paneW - S(74), hdrH),
-                         &sh.sfPath, &hdrBrush);
-
-            if (!pane.marked.empty()) {
-                wchar_t mk[24]{};
-                swprintf(mk, std::size(mk), L"已选 %d", static_cast<int>(pane.marked.size()));
-                g.DrawString(mk, -1, &fMeta,
-                             Gdiplus::RectF(x + paneW - S(72), panesTop, S(56), hdrH), &sh.sfRight, &greenBrush);
-            }
-
-            Gdiplus::Pen dp(PC_DIVIDER, S(1.0f));
-            g.DrawLine(&dp, x + S(14), panesTop + hdrH, x + paneW - S(14), panesTop + hdrH);
-
-            const float listTop = panesTop + hdrH + S(8);
-            const float listH   = panesH - hdrH - S(16);
-            const float rowH    = listH / static_cast<float>(PC_VISIBLE_ROWS);
-
-            if (pane.entries.empty()) {
-                std::wstring em = pane.errorMsg.empty() ? L"空文件夹" : pane.errorMsg;
-                g.DrawString(em.c_str(), -1, &fItem,
-                             Gdiplus::RectF(x, listTop + listH * 0.38f, paneW, S(34)), &sh.sfCenter, &mutedBrush);
-            } else {
-                const int   n       = static_cast<int>(pane.entries.size());
-                const float scrollF = m_scrollSpring[p].value;
-                const float slideX  = S(m_paneSlide[p].value);
-                const float rx      = x + S(8);
-                const float rw      = paneW - S(22);
-                const float rh      = rowH - S(4);
-
-                Gdiplus::GraphicsState clipState = g.Save();
-                g.SetClip(Gdiplus::RectF(x + S(4), listTop - S(2), paneW - S(16), listH + S(4)));
-                if (std::fabs(slideX) > 0.1f) {
-                    g.TranslateTransform(slideX, 0.0f);
-                }
-
-                // Smooth gliding Xbox-green row selection highlight behind rows
-                if (focus > 0.02f) {
-                    const float pillY = listTop + (m_selSpring[p].value - scrollF) * rowH;
-                    if (pillY + rh >= listTop - S(6) && pillY <= listTop + listH + S(6)) {
-                        BYTE fillA = static_cast<BYTE>(255.0f * focus);
-                        BYTE edgeA = static_cast<BYTE>(255.0f * focus);
-                        Gdiplus::SolidBrush sb(Gdiplus::Color(fillA, 26, 46, 33));
-                        PcFillRoundRect(g, sb, rx, pillY, rw, rh, S(11));
-                        Gdiplus::Pen sp(Gdiplus::Color(edgeA, 34, 197, 94), S(1.55f));
-                        PcDrawRoundRect(g, sp, rx, pillY, rw, rh, S(11));
-                    }
-                }
-
-                const int firstIdx = std::max(0, static_cast<int>(std::floor(scrollF)) - 1);
-                const int lastIdx  = std::min(n - 1, static_cast<int>(std::ceil(scrollF)) + PC_VISIBLE_ROWS);
-
-                for (int idx = firstIdx; idx <= lastIdx; ++idx) {
-                    const Entry& e  = pane.entries[idx];
-                    const float ry  = listTop + (static_cast<float>(idx) - scrollF) * rowH;
-
-                    if (ry + rh > listTop && ry < listTop + listH) {
-                        m_rowHits.push_back({
-                            { static_cast<LONG>(rx), static_cast<LONG>(std::max(listTop, ry)),
-                              static_cast<LONG>(rx + rw), static_cast<LONG>(std::min(listTop + listH, ry + rh)) },
-                            p, idx
-                        });
-                    }
-
-                    const bool sel    = (active && idx == pane.selected);
-                    const bool hov    = (!m_menuOpen && m_hover.kind == 1 && m_hover.pane == p && m_hover.idx == idx);
-                    const bool marked = (pane.marked.find(e.fullPath) != pane.marked.end());
-
-                    if (hov && !sel) {
-                        Gdiplus::SolidBrush hb(PC_ROW_HOV);
-                        PcFillRoundRect(g, hb, rx, ry, rw, rh, S(11));
-                    }
-
-                    if (marked) {
-                        Gdiplus::SolidBrush mb(PC_GREEN);
-                        PcFillRoundRect(g, mb, rx + S(4), ry + S(8), S(3.5f), rh - S(16), S(2));
-                    }
-
-                    const float icx = rx + S(24);
-                    const float icy = ry + rh * 0.5f;
-                    const float ics = S(20);
-                    Gdiplus::Color icCol = (e.kind == EntryKind::Executable || sel || marked) ? PC_GREEN : PC_TEXT_SEC;
-                    switch (e.kind) {
-                        case EntryKind::Drive:      DrawDriveGlyph (g, icx, icy, ics, icCol); break;
-                        case EntryKind::Folder:     DrawFolderGlyph(g, icx, icy, ics, icCol); break;
-                        case EntryKind::Executable: DrawExeGlyph   (g, icx, icy, ics, icCol); break;
-                        case EntryKind::File:       DrawFileGlyph  (g, icx, icy, ics, icCol); break;
-                    }
-
-                    const float metaW = e.meta.empty() ? 0.0f : S(82);
-                    const float tx    = rx + S(44);
-                    const float tw    = rw - S(52) - metaW;
-
-                    if (e.kind == EntryKind::Drive && e.usedFraction >= 0.0f) {
-                        // Drive label slightly raised + razor-thin Apple-style storage bar beneath
-                        g.DrawString(e.name.c_str(), -1, sel ? &fItemBold : &fItem,
-                                     Gdiplus::RectF(tx, ry + S(2), tw, rh - S(12)), &sh.sfLeft,
-                                     (sel || marked) ? &priBrush : &secBrush);
-                        const float barY = ry + rh - S(8);
-                        const float barH = S(3.0f);
-                        const float barW = std::min(tw, S(180));
-                        Gdiplus::SolidBrush trB(Gdiplus::Color(255, 44, 48, 56));
-                        PcFillRoundRect(g, trB, tx, barY, barW, barH, barH * 0.5f);
-                        const float uf = std::max(0.02f, std::min(1.0f, e.usedFraction));
-                        Gdiplus::Color fillC = (uf >= 0.90f) ? Gdiplus::Color(255, 224, 76, 76) : PC_GREEN;
-                        Gdiplus::SolidBrush flB(fillC);
-                        PcFillRoundRect(g, flB, tx, barY, std::max(barH, barW * uf), barH, barH * 0.5f);
-                    } else {
-                        g.DrawString(e.name.c_str(), -1, sel ? &fItemBold : &fItem,
-                                     Gdiplus::RectF(tx, ry, tw, rh), &sh.sfLeft,
-                                     (sel || marked) ? &priBrush : &secBrush);
-                    }
-
-                    if (!e.meta.empty()) {
-                        g.DrawString(e.meta.c_str(), -1, &fMeta,
-                                     Gdiplus::RectF(rx + rw - metaW - S(8), ry, metaW, rh),
-                                     &sh.sfRight, &mutedBrush);
-                    }
-                }
-
-                g.Restore(clipState);
-
-                if (n > PC_VISIBLE_ROWS) {
-                    const float sbx = x + paneW - S(9);
-                    const float sbw = S(3.5f);
-                    Gdiplus::SolidBrush track(PC_DIVIDER);
-                    PcFillRoundRect(g, track, sbx, listTop, sbw, listH, sbw * 0.5f);
-                    float ratio = static_cast<float>(PC_VISIBLE_ROWS) / static_cast<float>(n);
-                    float th    = std::max(S(26), listH * ratio);
-                    float frac  = std::max(0.0f, std::min(1.0f, scrollF / static_cast<float>(n - PC_VISIBLE_ROWS)));
-                    Gdiplus::SolidBrush thumb(PcLerpColor(PC_TEXT_MUTED, PC_GREEN, focus));
-                    PcFillRoundRect(g, thumb, sbx, listTop + (listH - th) * frac, sbw, th, sbw * 0.5f);
-                }
-            }
-        }
-
-        const float mp = std::max(0.0f, std::min(1.2f, m_menuSpring.value));
-        if (mp > 0.015f) {
-            const float mpClamped = std::min(1.0f, mp);
-            Gdiplus::SolidBrush dim(Gdiplus::Color(static_cast<BYTE>(155.0f * mpClamped), 8, 9, 11));
-            PcFillRoundRect(g, dim, px, py, pw, ph, pr);
-
-            const float mw   = S(320);
-            const float rowH = S(46);
-            const float mh   = S(58) + rowH * static_cast<float>(PA_COUNT) + S(14);
-            const float mx   = px + (pw - mw) * 0.5f;
-            const float my   = py + (ph - mh) * 0.5f;
-
-            Gdiplus::GraphicsState ms = g.Save();
-            const float mScale = 0.88f + 0.12f * mp;
-            const float mcx    = mx + mw * 0.5f;
-            const float mcy    = my + mh * 0.5f;
-            g.TranslateTransform(mcx, mcy);
-            g.ScaleTransform(mScale, mScale);
-            g.TranslateTransform(-mcx, -mcy);
-
-            Gdiplus::LinearGradientBrush mbg(
-                Gdiplus::PointF(mx, my), Gdiplus::PointF(mx, my + mh), PC_BG_TOP, PC_BG_BOT);
-            PcFillRoundRect(g, mbg, mx, my, mw, mh, S(20));
-            Gdiplus::Pen mbdr(PC_GREEN, S(1.4f));
-            PcDrawRoundRect(g, mbdr, mx, my, mw, mh, S(20));
-
-            g.DrawString(L"操作", -1, &fTitle,
-                         Gdiplus::RectF(mx + S(20), my + S(12), mw - S(40), S(34)), &sh.sfLeft, &priBrush);
-
-            const wchar_t* menuLabels[PA_COUNT] = {
-                L"复制到另一侧",
-                L"移动到另一侧",
-                L"删除到回收站",
-                L"新建文件夹",
-                L"此电脑",
-                L"刷新",
-                L"关闭"
+        // Pane Path Header Bar
+        const float pHdrH = S(42.0f);
+        float textLeft = lx + S(16.0f);
+        if (!pane.path.empty()) {
+            const float bSz = S(26.0f);
+            const float bX  = lx + S(10.0f);
+            const float bY  = paneY + (pHdrH - bSz) * 0.5f;
+            m_backRects[p] = {
+                static_cast<LONG>(bX), static_cast<LONG>(bY),
+                static_cast<LONG>(bX + bSz), static_cast<LONG>(bY + bSz)
             };
+            const bool bHov = (m_hover.kind == 3 && m_hover.pane == p);
+            Gfx::FillRR(dc, m_surf, bX, bY, bSz, bSz, bSz * 0.5f,
+                        Theme::Rgba(255, 255, 255, (bHov ? 0.14f : 0.055f) * alpha));
+            Gfx::Icons::ChevronLeft(dc, m_surf, bX + bSz * 0.5f, bY + bSz * 0.5f, S(13.0f),
+                                    Theme::WithAlpha(bHov ? Theme::TextPri : Theme::TextSec, alpha));
+            textLeft = bX + bSz + S(8.0f);
+        } else {
+            m_backRects[p] = {};
+        }
 
+        const float badgeReserve = pane.marked.empty() ? S(14.0f) : S(82.0f);
+        const std::wstring headerTxt = pane.path.empty() ? L"此电脑" : pane.path;
+        Gfx::DrawTextStr(dc, m_surf, headerTxt, m_fmtPath,
+                         textLeft, paneY, (lx + paneW - badgeReserve) - textLeft, pHdrH,
+                         Theme::WithAlpha(Theme::Lerp(Theme::TextSec, Theme::TextPri, foc), alpha));
+
+        if (!pane.marked.empty()) {
+            const float bw = S(64.0f);
+            const float bh = S(22.0f);
+            const float bx = lx + paneW - bw - S(12.0f);
+            const float by = paneY + (pHdrH - bh) * 0.5f;
+            Gfx::FillRR(dc, m_surf, bx, by, bw, bh, bh * 0.5f, Theme::WithAlpha(Theme::Emerald, 0.18f * alpha));
+            Gfx::DrawTextStr(dc, m_surf, L"已选 " + std::to_wstring(pane.marked.size()), m_fmtBadge,
+                             bx, by, bw, bh, Theme::WithAlpha(Theme::Emerald, alpha));
+        }
+
+        dc->DrawLine(D2D1::Point2F(lx + S(12.0f), paneY + pHdrH),
+                     D2D1::Point2F(lx + paneW - S(12.0f), paneY + pHdrH),
+                     m_surf.Brush(Theme::WithAlpha(Theme::Divider, alpha)), S(1.0f));
+
+        // List viewport clipped inside pane
+        const float listY   = paneY + pHdrH + S(6.0f);
+        const float listH   = paneH - pHdrH - S(12.0f);
+        const float rowH    = listH / static_cast<float>(PC_VISIBLE_ROWS);
+        const float slideDx = m_paneSlide[p].value * S(46.0f);
+        const float slideAl = std::max(0.0f, 1.0f - std::fabs(m_paneSlide[p].value) * 0.65f) * alpha;
+
+        dc->PushAxisAlignedClip(D2D1::RectF(lx + S(4.0f), listY, lx + paneW - S(4.0f), listY + listH),
+                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        if (!pane.errorMsg.empty()) {
+            Gfx::DrawTextStr(dc, m_surf, pane.errorMsg, m_fmtRow,
+                             lx + S(20.0f), listY + S(20.0f), paneW - S(40.0f), S(32.0f),
+                             Theme::WithAlpha(Theme::Crimson, slideAl));
+        } else if (pane.entries.empty()) {
+            Gfx::DrawTextStr(dc, m_surf, L"空文件夹", m_fmtRow,
+                             lx + S(20.0f), listY + S(20.0f), paneW - S(40.0f), S(32.0f),
+                             Theme::WithAlpha(Theme::TextMuted, slideAl));
+        } else {
+            const float scrVal = m_scrollSpring[p].value;
+            const float selVal = m_selSpring[p].value;
+
+            // Gliding Pearlescent Frosted Selection Capsule + Delicate Emerald Left Bar
             {
-                const float rx = mx + S(12);
-                const float rw = mw - S(24);
-                const float rh = rowH - S(6);
-                const float ry = my + S(54) + m_menuSelSpring.value * rowH;
-                Gdiplus::SolidBrush sb(PC_GREEN_XBOX);
-                PcFillRoundRect(g, sb, rx, ry, rw, rh, S(11));
+                const float sy = listY + (selVal - scrVal) * rowH + S(2.0f);
+                const float sh = rowH - S(4.0f);
+                const float sx = lx + S(8.0f) + slideDx;
+                const float sw = paneW - S(16.0f);
+                const float sr = S(11.0f);
+
+                const float topA = (0.045f + 0.095f * foc) * slideAl;
+                const float botA = (0.025f + 0.048f * foc) * slideAl;
+                Gfx::FillVertGradRR(dc, sx, sy, sw, sh, sr,
+                                    Theme::Rgba(255, 255, 255, topA), Theme::Rgba(255, 255, 255, botA));
+                Gfx::DrawRR(dc, m_surf, sx, sy, sw, sh, sr,
+                            Theme::Rgba(255, 255, 255, (0.04f + 0.10f * foc) * slideAl), S(1.0f));
+                if (foc > 0.04f) {
+                    const float barH = std::min(S(20.0f), sh - S(10.0f));
+                    Gfx::FillRR(dc, m_surf, sx + S(4.0f), sy + (sh - barH) * 0.5f, S(3.0f), barH, S(1.5f),
+                                Theme::WithAlpha(Theme::Emerald, foc * slideAl));
+                }
             }
 
-            for (int i = 0; i < PA_COUNT; ++i) {
-                const float ry = my + S(54) + i * rowH;
-                const float rx = mx + S(12);
-                const float rw = mw - S(24);
-                const float rh = rowH - S(6);
-                m_menuRects[i] = { static_cast<LONG>(rx), static_cast<LONG>(ry),
-                                   static_cast<LONG>(rx + rw), static_cast<LONG>(ry + rh) };
-                const bool sel = (i == m_menuSel);
-                g.DrawString(menuLabels[i], -1, &fMenu,
-                             Gdiplus::RectF(rx + S(14), ry, rw - S(28), rh), &sh.sfLeft,
-                             sel ? &priBrush : &secBrush);
+            const int firstVis = std::max(0, static_cast<int>(std::floor(scrVal)) - 1);
+            const int lastVis  = std::min(static_cast<int>(pane.entries.size()) - 1, firstVis + PC_VISIBLE_ROWS + 2);
+
+            for (int idx = firstVis; idx <= lastVis; ++idx) {
+                const Entry& e  = pane.entries[idx];
+                const float ry  = listY + (static_cast<float>(idx) - scrVal) * rowH;
+                const float rx  = lx + S(8.0f) + slideDx;
+                const float rw  = paneW - S(16.0f);
+                const bool isSel = (idx == pane.selected);
+                const bool isHov = (m_hover.kind == 1 && m_hover.pane == p && m_hover.idx == idx);
+                const bool isMrk = (pane.marked.count(e.fullPath) > 0);
+
+                if (ry + rowH > listY && ry < listY + listH) {
+                    m_rowHits.push_back({
+                        { static_cast<LONG>(lx + S(8.0f)), static_cast<LONG>(std::max(listY, ry)),
+                          static_cast<LONG>(lx + paneW - S(8.0f)), static_cast<LONG>(std::min(listY + listH, ry + rowH)) },
+                        p, idx
+                    });
+                }
+
+                if (isHov && !isSel) {
+                    Gfx::FillRR(dc, m_surf, rx, ry + S(2.0f), rw, rowH - S(4.0f), S(11.0f),
+                                Theme::Rgba(255, 255, 255, 0.048f * slideAl));
+                }
+
+                if (isMrk) {
+                    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rx + S(12.0f), ry + rowH * 0.5f), S(3.2f), S(3.2f)),
+                                    m_surf.Brush(Theme::WithAlpha(Theme::Emerald, slideAl)));
+                }
+
+                D2D1_COLOR_F icCol = (e.kind == EntryKind::Executable) ? Theme::Emerald
+                                   : (isSel && foc > 0.5f)             ? Theme::TextPri
+                                   : Theme::TextSec;
+                icCol.a *= slideAl;
+                const float icX = rx + S(26.0f);
+                const float icY = ry + rowH * 0.5f;
+                const float icS = S(18.0f);
+                switch (e.kind) {
+                    case EntryKind::Drive:      Gfx::Icons::Drive  (dc, m_surf, icX, icY, icS, icCol); break;
+                    case EntryKind::Folder:     Gfx::Icons::Folder (dc, m_surf, icX, icY, icS, icCol); break;
+                    case EntryKind::Executable: Gfx::Icons::PlayExe(dc, m_surf, icX, icY, icS, icCol); break;
+                    case EntryKind::File:       Gfx::Icons::FileDoc(dc, m_surf, icX, icY, icS, icCol); break;
+                }
+
+                const bool hasMeta = !e.meta.empty();
+                const float metaW  = hasMeta ? S(92.0f) : S(8.0f);
+                const float nameX  = rx + S(44.0f);
+                const float nameW  = rw - S(50.0f) - metaW;
+                D2D1_COLOR_F nmCol = (isSel && foc > 0.5f) ? Theme::TextPri
+                                   : (e.kind == EntryKind::Executable) ? Theme::Lerp(Theme::TextPri, Theme::Emerald, 0.35f)
+                                   : Theme::Lerp(Theme::TextSec, Theme::TextPri, isSel ? 0.85f : 0.45f);
+                nmCol.a *= slideAl;
+
+                if (e.usedFraction >= 0.0f) {
+                    Gfx::DrawTextStr(dc, m_surf, e.name, m_fmtRow, nameX, ry + S(4.0f), nameW, rowH * 0.56f, nmCol);
+                    const float barX = nameX;
+                    const float barY = ry + rowH - S(10.0f);
+                    const float barW = std::min(S(156.0f), nameW);
+                    const float barH = S(3.5f);
+                    Gfx::FillRR(dc, m_surf, barX, barY, barW, barH, barH * 0.5f, Theme::Rgba(255, 255, 255, 0.11f * slideAl));
+                    const D2D1_COLOR_F barCol = (e.usedFraction > 0.88f) ? Theme::Crimson : Theme::Emerald;
+                    Gfx::FillRR(dc, m_surf, barX, barY, std::max(barH, barW * e.usedFraction), barH, barH * 0.5f,
+                                Theme::WithAlpha(barCol, 0.88f * slideAl));
+                } else {
+                    Gfx::DrawTextStr(dc, m_surf, e.name, m_fmtRow, nameX, ry, nameW, rowH, nmCol);
+                }
+
+                if (hasMeta) {
+                    Gfx::DrawTextStr(dc, m_surf, e.meta, m_fmtMeta,
+                                     rx + rw - metaW - S(10.0f), ry, metaW, rowH,
+                                     Theme::WithAlpha(Theme::TextMuted, slideAl));
+                }
             }
 
-            g.Restore(ms);
+            // Sleek ultra-thin iOS scrollbar thumb
+            const int total = static_cast<int>(pane.entries.size());
+            if (total > PC_VISIBLE_ROWS) {
+                const float thumbH = std::max(S(24.0f), listH * (static_cast<float>(PC_VISIBLE_ROWS) / static_cast<float>(total)));
+                const float ratio  = std::max(0.0f, std::min(1.0f, scrVal / static_cast<float>(total - PC_VISIBLE_ROWS)));
+                const float thumbY = listY + ratio * (listH - thumbH);
+                Gfx::FillRR(dc, m_surf, lx + paneW - S(5.5f), thumbY, S(3.0f), thumbH, S(1.5f),
+                            Theme::Rgba(255, 255, 255, (0.14f + 0.14f * foc) * slideAl));
+            }
+        }
+
+        dc->PopAxisAlignedClip();
+    }
+
+    // Y-Button Actions Modal Sheet (spring scale + obsidian glass)
+    const float mp = m_menuSpring.value;
+    if (mp > 0.015f) {
+        const float ma = std::max(0.0f, std::min(1.0f, mp)) * alpha;
+        Gfx::FillRR(dc, m_surf, px, py, pw, ph, pr, Theme::Rgba(4, 6, 10, 0.56f * ma));
+
+        const float mw  = S(284.0f);
+        const float rH  = S(42.0f);
+        const float mh  = S(24.0f) + rH * static_cast<float>(PA_COUNT);
+        const float mx  = px + (pw - mw) * 0.5f;
+        const float my  = py + (ph - mh) * 0.5f + (1.0f - mp) * S(12.0f);
+
+        Gfx::DrawGlassPanel(dc, m_surf, mx, my, mw, mh, S(20.0f), m_scale, false);
+
+        const float sy = my + S(12.0f) + m_menuSelSpring.value * rH;
+        const bool isDel = (m_menuSelSpring.value > 1.5f && m_menuSelSpring.value < 2.5f);
+        Gfx::FillVertGradRR(dc, mx + S(10.0f), sy + S(2.0f), mw - S(20.0f), rH - S(4.0f), S(11.0f),
+                            isDel ? Theme::Rgba(255, 69, 58, 0.24f * ma) : Theme::Rgba(255, 255, 255, 0.15f * ma),
+                            isDel ? Theme::Rgba(255, 69, 58, 0.12f * ma) : Theme::Rgba(255, 255, 255, 0.08f * ma));
+        Gfx::FillRR(dc, m_surf, mx + S(14.0f), sy + (rH - S(18.0f)) * 0.5f, S(3.0f), S(18.0f), S(1.5f),
+                    Theme::WithAlpha(isDel ? Theme::Crimson : Theme::Emerald, ma));
+
+        const wchar_t* menuLabels[PA_COUNT] = {
+            L"复制到另一侧",
+            L"移动到另一侧",
+            L"删除到回收站",
+            L"新建文件夹",
+            L"返回此电脑",
+            L"刷新列表",
+            L"关闭"
+        };
+        for (int i = 0; i < PA_COUNT; ++i) {
+            const float iy = my + S(12.0f) + i * rH;
+            m_menuRects[i] = {
+                static_cast<LONG>(mx + S(10.0f)), static_cast<LONG>(iy),
+                static_cast<LONG>(mx + mw - S(10.0f)), static_cast<LONG>(iy + rH)
+            };
+            D2D1_COLOR_F tc = (i == PA_DELETE)
+                ? Theme::Lerp(Theme::Crimson, Theme::TextPri, m_menuSel == i ? 0.3f : 0.0f)
+                : (m_menuSel == i ? Theme::TextPri : Theme::TextSec);
+            tc.a *= ma;
+            Gfx::DrawTextStr(dc, m_surf, menuLabels[i], m_fmtMenu, mx + S(28.0f), iy, mw - S(44.0f), rH, tc);
         }
     }
 
-    POINT ptSrc{0, 0};
-    SIZE  szWnd{W, H};
-    BLENDFUNCTION bf{};
-    bf.BlendOp             = AC_SRC_OVER;
-    bf.BlendFlags          = 0;
-    bf.SourceConstantAlpha = static_cast<BYTE>(alpha * 255.0f);
-    bf.AlphaFormat         = AC_SRC_ALPHA;
-
-    UpdateLayeredWindow(m_hwnd, hScreen, nullptr, &szWnd, m_memDC, &ptSrc, 0, &bf, ULW_ALPHA);
-    ReleaseDC(nullptr, hScreen);
+    m_surf.EndDraw();
 }

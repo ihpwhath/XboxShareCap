@@ -2,20 +2,25 @@
 
 #include "common.h"
 #include "spring.h"
+#include "gpu_ui.h"
 
 #include <functional>
 #include <vector>
 
 struct UiCallbacks {
     std::function<void(const AppConfig&)> onConfigChanged;
+    std::function<void()>                 onPreviewOverlay;
     std::function<void()>                 onMinimizeToTray;
     std::function<void()>                 onExitApp;
 };
 
+// Apple-grade GPU-accelerated Settings Window (Direct2D + DirectComposition + native VSync).
+// Fixed-size borderless Obsidian Glass panel with zero white flash, zero resize jitter,
+// iOS NavigationStack horizontal push/pop into Advanced settings, and tactile UISwitches.
 class SettingsWindow {
 public:
     SettingsWindow() = default;
-    ~SettingsWindow();
+    ~SettingsWindow() { Destroy(); }
 
     bool Create(HINSTANCE hInst, HWND ownerOrParent, HICON appIcon,
                 const AppConfig& cfg, UiCallbacks callbacks);
@@ -23,24 +28,33 @@ public:
 
     void ShowAndActivate();
     void HideToTray();
-    bool IsVisible() const;
+    void StepAnimation();
+
+    bool IsVisible() const { return m_visible && !m_closing; }
     HWND GetHwnd() const { return m_hwnd; }
 
     void UpdateState(const AppConfig& cfg, const ControllerStatus& status);
 
 private:
-    enum class HitId {
+    enum class HitId : int {
         None = 0,
         BtnMinimize,
         BtnClose,
+        BtnNavBack,
         RowToggleRec,
+        RowTogglePauseGame,
         RowToggleAutoStart,
         RowToggleNotify,
         RowToggleHaptics,
-        RowToggleAdvanced,
+        RowOpenAdvanced,
         SegFbNone,
         SegFbViewMenu,
         SegFbGuide,
+        SegLp400,
+        SegLp600,
+        SegLp800,
+        SegLp1000,
+        BtnPreviewOverlay,
         BtnExit,
         BtnHideTray,
     };
@@ -53,57 +67,58 @@ private:
     static LRESULT CALLBACK WndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT WndProc(UINT msg, WPARAM wParam, LPARAM lParam);
 
-    void ApplyDwmStyle();
-    void UpdateDpi(UINT newDpi);
-    void EnsureBackbuffer(HDC refDc, int w, int h);
-    void ReleaseBackbuffer();
-    void EnsureCachedIcon(int pxSize);
-    void StartAnimTimer();
-
-    float CurrentLogicalH() const;
-    void  ResizeToFit();
-    float S(float logicalPx) const { return logicalPx * (static_cast<float>(m_dpi) / 96.0f); }
+    float S(float logicalPx) const { return logicalPx * m_scale; }
     int   Si(float logicalPx) const { return static_cast<int>(S(logicalPx) + 0.5f); }
 
-    void OnPaint();
-    void OnMouseMove(int x, int y);
-    void OnLButtonDown(int x, int y);
-    void OnLButtonUp(int x, int y);
-    void OnClick(HitId id);
-    void OnAnimTick();
+    void UpdateDpi(UINT newDpi, bool reposition);
+    void EnsureFonts();
+    void ReleaseFonts();
+    void SetAnimating(bool on);
+    void SyncSpringTargets(bool instant);
+    void FinishHide();
+    void Render();
 
     HitId HitTest(int x, int y) const;
-    void  SyncSpringTargets(bool instant);
+    void  OnClick(HitId id);
+    static int LongPressMsToIdx(int ms);
+    static int IdxToLongPressMs(int idx);
 
-    HWND             m_hwnd         = nullptr;
-    HINSTANCE        m_hInst        = nullptr;
-    UINT             m_dpi          = 96;
-    AppConfig        m_cfg{};
-    ControllerStatus m_status{};
-    bool             m_advancedOpen = false;
-    UiCallbacks      m_cb{};
+    HWND               m_hwnd          = nullptr;
+    HINSTANCE          m_hInst         = nullptr;
+    GpuSurface         m_surf;
+    UINT               m_dpi           = 96;
+    float              m_scale         = 1.0f;
+    float              m_fontScale     = 0.0f;
 
-    // Persistent backbuffer & cached app icon
-    HDC              m_memDC        = nullptr;
-    HBITMAP          m_hBmp         = nullptr;
-    HGDIOBJ          m_oldBmp       = nullptr;
-    int              m_bufW         = 0;
-    int              m_bufH         = 0;
-    void*            m_iconBmp      = nullptr; // Gdiplus::Bitmap*
-    int              m_iconPx       = 0;
+    IDWriteTextFormat* m_fmtBrand      = nullptr;
+    IDWriteTextFormat* m_fmtNavTitle   = nullptr;
+    IDWriteTextFormat* m_fmtHeroTitle  = nullptr;
+    IDWriteTextFormat* m_fmtBadge      = nullptr;
+    IDWriteTextFormat* m_fmtRow        = nullptr;
+    IDWriteTextFormat* m_fmtSection    = nullptr;
+    IDWriteTextFormat* m_fmtSeg        = nullptr;
+    IDWriteTextFormat* m_fmtBtn        = nullptr;
 
-    // 120Hz iOS spring animations
-    AnimClock        m_clock{};
-    Spring           m_toggleSpring[4]{};
-    Spring           m_advSpring{};
-    Spring           m_segSpring{};
-    Spring           m_btnPress[2]{};
-    Spring           m_winAlphaSpring{};
-    bool             m_animActive   = false;
-    int              m_lastWinH     = 0;
+    AppConfig          m_cfg{};
+    ControllerStatus   m_status{};
+    UiCallbacks        m_cb{};
+
+    bool               m_visible       = false;
+    bool               m_closing       = false;
+    bool               m_animating     = false;
+    bool               m_advancedPage  = false;
+
+    AnimClock          m_clock{};
+    Spring             m_openSpring{};
+    Spring             m_pageSpring{};      // 0 = Main, 1 = Advanced (iOS NavigationStack)
+    Spring             m_toggleSpring[5]{}; // 5 UISwitches
+    Spring             m_fbSegSpring{};     // 0..2
+    Spring             m_lpSegSpring{};     // 0..3
+    Spring             m_btnPress[2]{};     // Bottom left / right buttons
 
     std::vector<HitRect> m_hits;
-    HitId m_hoverId       = HitId::None;
-    HitId m_downId        = HitId::None;
-    bool  m_trackingMouse = false;
+    RECT               m_headerDragRect{};
+    HitId              m_hoverId       = HitId::None;
+    HitId              m_downId        = HitId::None;
+    bool               m_trackingMouse = false;
 };

@@ -5,6 +5,8 @@ TARGET   := XboxShareCap.exe
 SRCS     := src/main.cpp \
             src/config.cpp \
             src/input_manager.cpp \
+            src/gpu_ui.cpp \
+            src/backdrop.cpp \
             src/tray.cpp \
             src/ui_window.cpp \
             src/overlay.cpp \
@@ -23,8 +25,8 @@ CXXFLAGS := -std=c++20 -O3 -flto=auto -Wall -Wextra -Wno-missing-field-initializ
 LDFLAGS  := -municode -mwindows -O3 -flto=auto -static -static-libgcc -static-libstdc++ \
             -Wl,--gc-sections -s
 
-LIBS     := -luser32 -lgdi32 -lgdiplus -ldwmapi -lshell32 -lole32 \
-            -ladvapi32 -lhid -lwtsapi32 -luuid
+LIBS     := -luser32 -lgdi32 -ldwmapi -ld3d11 -ld2d1 -ldwrite -ldcomp -ldxgi \
+            -lshell32 -lole32 -ladvapi32 -lhid -lwtsapi32 -luuid
 
 all: $(TARGET)
 

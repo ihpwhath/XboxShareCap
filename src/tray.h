@@ -27,7 +27,7 @@ public:
     void Restore();
 
     void SetTooltip(const std::wstring& tooltipExtra = L"");
-    void ShowContextMenu(bool autoStartEnabled);
+    void ShowContextMenu(bool autoStartEnabled, bool isRecording);
 
     HICON GetAppIcon() const { return m_iconNormal; }
 

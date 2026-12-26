@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "spring.h"
+#include "gpu_ui.h"
 
 #include <cstdint>
 #include <functional>
@@ -17,14 +18,12 @@ struct PadCommanderCallbacks {
     std::function<void()>                                                                        onClosed;
 };
 
-// Native C++20 port of PadCommander (https://github.com/geekrhapsody/padcommander, MIT License)
-// Gamepad-first dual-pane file manager integrated directly into XboxShareCap.
-// Features 120Hz iOS spring open/close, push/pop directory slides, inertial list scrolling,
-// gliding row selection, natural filename sorting, drive usage bars, saved pane paths, and micro-haptics.
+// Native C++20 GPU port of PadCommander (https://github.com/geekrhapsody/padcommander, MIT License).
+// Dual-pane gamepad-first file manager rendered with Direct2D + DirectComposition locked to native VSync.
 class PadCommanderWindow {
 public:
     PadCommanderWindow() = default;
-    ~PadCommanderWindow();
+    ~PadCommanderWindow() { Destroy(); }
 
     bool Create(HINSTANCE hInst, PadCommanderCallbacks cb);
     void Destroy();
@@ -32,10 +31,15 @@ public:
     void SetInitialPaths(const std::wstring& leftDir, const std::wstring& rightDir);
 
     void Show();
-    void Hide();          // Smooth iOS spring sheet dismiss
+    void Hide();          // Smooth iOS spring dismiss
     void HideImmediate(); // Instant hide (before game launch / suspend / exit)
-    bool IsVisible() const { return m_visible && !m_closing; }
-    bool IsWindowShown() const { return m_visible; }
+    void StepAnimation();
+    void RefreshIfOnDrives();
+
+    bool     IsVisible() const { return m_visible && !m_closing; }
+    bool     IsWindowShown() const { return m_visible; }
+    HWND     GetHwnd() const { return m_hwnd; }
+    HMONITOR GetActiveMonitor() const { return m_activeMon; }
 
     void HandleNav(OverlayNavKey key);
 
@@ -52,7 +56,7 @@ private:
         std::wstring name;
         std::wstring fullPath;
         std::wstring meta;
-        float        usedFraction = -1.0f; // >= 0 for drives to render sleek storage bar
+        float        usedFraction = -1.0f;
     };
 
     struct Pane {
@@ -76,7 +80,7 @@ private:
     };
 
     struct HitTarget {
-        int kind = -1; // 0 = close btn, 1 = pane row, 2 = action menu row
+        int kind = -1; // 0 = close btn, 1 = pane row, 2 = action menu row, 3 = pane back btn
         int pane = 0;
         int idx  = -1;
     };
@@ -88,11 +92,9 @@ private:
     int   Si(float logicalPx) const { return static_cast<int>(S(logicalPx) + 0.5f); }
 
     void PositionOnActiveMonitor();
-    void EnsureBackbuffer(int w, int h);
-    void ReleaseBackbuffer();
-    void EnsureCachedIcon(int pxSize);
-    void StartAnimTimer();
-    void OnAnimTick();
+    void EnsureFonts();
+    void ReleaseFonts();
+    void SetAnimating(bool on);
     void FinishHide();
     void SyncPaneSprings(bool snap);
     void NotifyPathsChanged();
@@ -104,40 +106,42 @@ private:
 
     void OpenSelected();
     void GoParentOrClose();
+    void GoParentInPane(int paneIdx);
     void ToggleMarkSelected();
     void ExecuteMenuAction(int idx);
     std::vector<std::wstring> GatherTargetPaths(const Pane& pane) const;
 
-    void RenderLayered();
+    void Render();
     HitTarget HitTest(int x, int y) const;
 
     HWND                  m_hwnd        = nullptr;
     HINSTANCE             m_hInst       = nullptr;
+    HMONITOR              m_activeMon   = nullptr;
+    GpuSurface            m_surf;
     UINT                  m_dpi         = 96;
     float                 m_scale       = 1.0f;
+    float                 m_fontScale   = 0.0f;
+
+    IDWriteTextFormat*    m_fmtTitle    = nullptr;
+    IDWriteTextFormat*    m_fmtPath     = nullptr;
+    IDWriteTextFormat*    m_fmtRow      = nullptr;
+    IDWriteTextFormat*    m_fmtMeta     = nullptr;
+    IDWriteTextFormat*    m_fmtBadge    = nullptr;
+    IDWriteTextFormat*    m_fmtMenu     = nullptr;
+
     bool                  m_visible     = false;
     bool                  m_closing     = false;
-    bool                  m_animActive  = false;
+    bool                  m_animating   = false;
     bool                  m_initialized = false;
     std::wstring          m_initLeftDir;
     std::wstring          m_initRightDir;
 
-    // Persistent reusable 32-bit ARGB backbuffer & icon cache
-    HDC                   m_memDC       = nullptr;
-    HBITMAP               m_hBmp        = nullptr;
-    HGDIOBJ               m_oldBmp      = nullptr;
-    int                   m_bufW        = 0;
-    int                   m_bufH        = 0;
-    void*                 m_iconBmp     = nullptr; // Gdiplus::Bitmap*
-    int                   m_iconPx      = 0;
-
-    // 120Hz iOS spring states
     AnimClock             m_clock{};
     Spring                m_openSpring{};
     Spring                m_scrollSpring[2]{};
     Spring                m_selSpring[2]{};
     Spring                m_paneFocus[2]{};
-    Spring                m_paneSlide[2]{}; // iOS UINavigationController horizontal push/pop slide
+    Spring                m_paneSlide[2]{};
     Spring                m_menuSpring{};
     Spring                m_menuSelSpring{};
 
@@ -149,6 +153,8 @@ private:
     HitTarget             m_hover{-1, 0, -1};
     bool                  m_tracking    = false;
     RECT                  m_closeRect{};
+    RECT                  m_paneRects[2]{};
+    RECT                  m_backRects[2]{};
     struct RowHit { RECT rc; int pane; int idx; };
     std::vector<RowHit>   m_rowHits;
     RECT                  m_menuRects[PA_COUNT]{};

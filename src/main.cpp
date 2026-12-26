@@ -6,62 +6,82 @@
 #include "overlay.h"
 #include "pad_commander.h"
 #include "toast.h"
+#include "backdrop.h"
+#include "game_freeze.h"
+#include "gpu_ui.h"
 #include "watchdog.h"
 #include "spring.h"
-#include "gfx_cache.h"
 
-#include <gdiplus.h>
 #include <shellapi.h>
 #include <dbt.h>
 #include <wtsapi32.h>
 #include <initguid.h>
 #include <hidclass.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <thread>
 
 namespace {
 
-constexpr UINT WM_APP_HOTKEY_DONE = WM_APP + 10;
+HINSTANCE            g_hInst               = nullptr;
+HWND                 g_hHostWnd            = nullptr;
+HDEVNOTIFY           g_hDevNotify          = nullptr;
+UINT                 g_msgTaskbar          = 0;
+UINT                 g_msgShowUi           = 0;
+bool                 g_watchdogActive      = false;
 
-HINSTANCE          g_hInst               = nullptr;
-HWND               g_hHostWnd            = nullptr;
-HDEVNOTIFY         g_hDevNotify          = nullptr;
-UINT               g_msgTaskbar          = 0;
-UINT               g_msgShowUi           = 0;
-bool               g_watchdogActive      = false;
+// Foreground focus & crash-safe game pause guard
+HWND                 g_prevGameWnd         = nullptr;
+bool                 g_suppressFocusReturn = false;
+ForegroundTargetInfo g_pendingFreezeTarget{};
+GameFreezeGuard      g_freeze;
 
-// Remember the game/app window that owned foreground focus before Overlay/PadCommander opened
-HWND               g_prevGameWnd         = nullptr;
-bool               g_suppressFocusReturn = false;
+// Live NVIDIA recording toggle tracker (synced across Share key, Overlay, Dynamic Island & Tray)
+bool                 g_isRecording         = false;
+ULONGLONG            g_recStartMs          = 0;
+std::wstring         g_lastSavedRecDur;
 
-AppConfig          g_cfg{};
-InputManager       g_input;
-TrayManager        g_tray;
-SettingsWindow     g_ui;
-OverlayWindow      g_overlay;
-PadCommanderWindow g_commander;
-ToastWindow        g_toast;
+AppConfig            g_cfg{};
+InputManager         g_input;
+TrayManager          g_tray;
+SettingsWindow       g_ui;
+BackdropWindow       g_backdrop;
+OverlayWindow        g_overlay;
+PadCommanderWindow   g_commander;
+ToastWindow          g_toast;
 
-std::atomic<bool>  g_hotkeyBusy{false};
+std::atomic<bool>    g_hotkeyBusy{false};
 
 // Share button state machine (deduplicated across GameInput / RawInput / XInput)
-bool      g_srcDown[3]     = {false, false, false};
-bool      g_shareHeld      = false;
-bool      g_longPressFired = false;
-ULONGLONG g_lastReleaseMs  = 0;
+bool                 g_srcDown[3]          = {false, false, false};
+bool                 g_shareHeld           = false;
+bool                 g_longPressFired      = false;
+ULONGLONG            g_lastReleaseMs       = 0;
 
 // Xbox Guide (Home) button state machine for floating overlay
-bool      g_guideSrcDown[3]   = {false, false, false};
-bool      g_guideHeld         = false;
-ULONGLONG g_lastGuideToggleMs = 0;
-bool      g_escWasDown        = false;
+bool                 g_guideSrcDown[3]     = {false, false, false};
+bool                 g_guideHeld           = false;
+ULONGLONG            g_lastGuideToggleMs   = 0;
+bool                 g_escWasDown          = false;
 
 LONG WINAPI WorkerUnhandledExceptionFilter(EXCEPTION_POINTERS* /*ep*/) {
+    // Immediately unfreeze any paused foreground game before Watchdog restarts us
+    GameFreezeGuard::ResumeFromSharedMemory();
     TerminateProcess(GetCurrentProcess(), 0xE0000001u);
     return EXCEPTION_EXECUTE_HANDLER;
+}
+
+std::wstring FormatElapsedMMSS(ULONGLONG elapsedMs) {
+    const uint64_t sec = elapsedMs / 1000ULL;
+    wchar_t buf[24]{};
+    swprintf(buf, std::size(buf), L"%02llu:%02llu",
+             static_cast<unsigned long long>(sec / 60ULL),
+             static_cast<unsigned long long>(sec % 60ULL));
+    return buf;
 }
 
 void PlayHapticIfEnabled(HapticCue cue) {
@@ -205,14 +225,43 @@ ForegroundTargetInfo CaptureForegroundTarget() {
     return info;
 }
 
-void SendNvidiaHotkey(WORD vkKey) {
+void ScheduleGameFreezeIfEnabled(const ForegroundTargetInfo& target) {
+    if (!g_hHostWnd) return;
+    KillTimer(g_hHostWnd, TIMER_FREEZE_GAME);
+    g_pendingFreezeTarget = {};
+    if (!g_cfg.pauseGameOnOverlay || !target.killable || target.pid == 0) return;
+    if (GameFreezeGuard::IsExcludedFromFreeze(target.exeName)) return;
+
+    // 45ms grace window lets DX11 Exclusive Fullscreen games process WM_ACTIVATEAPP(FALSE) cleanly
+    g_pendingFreezeTarget = target;
+    SetTimer(g_hHostWnd, TIMER_FREEZE_GAME, 45, nullptr);
+}
+
+void CancelFreezeAndResumeGame() {
+    if (g_hHostWnd) KillTimer(g_hHostWnd, TIMER_FREEZE_GAME);
+    g_pendingFreezeTarget = {};
+    g_freeze.Resume();
+}
+
+void UpdateTimersForCurrentState();
+
+void OnFloatingSurfaceClosed() {
+    if (g_overlay.IsWindowShown() || g_commander.IsWindowShown()) return;
+    CancelFreezeAndResumeGame();
+    g_backdrop.Hide();
+    g_toast.SetSuppressedByOverlay(false);
+    MaybeRestorePreviousForeground();
+    UpdateTimersForCurrentState();
+}
+
+void SendNvidiaHotkey(WORD vkKey, LPARAM stateTag) {
     bool expected = false;
     if (!g_hotkeyBusy.compare_exchange_strong(expected, true)) {
         return;
     }
 
     HWND notifyWnd = g_hHostWnd;
-    std::thread([vkKey, notifyWnd]() {
+    std::thread([vkKey, stateTag, notifyWnd]() {
         auto makeKey = [](WORD vk, bool keyUp) -> INPUT {
             INPUT in{};
             in.type       = INPUT_KEYBOARD;
@@ -235,22 +284,36 @@ void SendNvidiaHotkey(WORD vkKey) {
         Sleep(22);
         SendInput(1, &altUp,   sizeof(INPUT));
 
-        // Delay screenshot toast so it never appears inside the captured frame
-        Sleep(vkKey == VK_F1 ? 220 : 30);
+        // Wait 200ms after Alt+F1 so NVIDIA captures a 100% clean frame before Dynamic Island appears
+        Sleep(vkKey == VK_F1 ? 200 : 30);
 
         g_hotkeyBusy.store(false);
         if (notifyWnd && IsWindow(notifyWnd)) {
-            PostMessageW(notifyWnd, WM_APP_HOTKEY_DONE, static_cast<WPARAM>(vkKey), 0);
+            PostMessageW(notifyWnd, WM_APP_HOTKEY_DONE, static_cast<WPARAM>(vkKey), stateTag);
         }
     }).detach();
 }
 
 void TriggerNvidiaScreenshot() {
-    SendNvidiaHotkey(VK_F1);
+    SendNvidiaHotkey(VK_F1, 0);
 }
 
 void TriggerNvidiaRecord() {
-    SendNvidiaHotkey(VK_F9);
+    if (g_hotkeyBusy.load()) return;
+
+    if (!g_isRecording) {
+        g_isRecording = true;
+        g_recStartMs  = GetTickCount64();
+        g_overlay.SetRecordingState(true, g_recStartMs);
+        SendNvidiaHotkey(VK_F9, 1);
+    } else {
+        const ULONGLONG elapsed = (GetTickCount64() >= g_recStartMs) ? (GetTickCount64() - g_recStartMs) : 0;
+        g_lastSavedRecDur = FormatElapsedMMSS(elapsed);
+        g_isRecording     = false;
+        g_recStartMs      = 0;
+        g_overlay.SetRecordingState(false, 0);
+        SendNvidiaHotkey(VK_F9, 0);
+    }
 }
 
 bool InvokeSetSuspendState(bool hibernate) {
@@ -266,24 +329,30 @@ bool InvokeSetSuspendState(bool hibernate) {
 
 void TriggerSystemSleep() {
     g_suppressFocusReturn = true;
+    CancelFreezeAndResumeGame();
+    g_backdrop.HideImmediate();
     g_input.StopHaptics();
     g_toast.Dismiss();
     if (!InvokeSetSuspendState(false) && g_cfg.showNotifications) {
-        g_toast.Show(ToastKind::Error, L"睡眠失败");
+        g_toast.ShowBanner(IslandIcon::Error, L"睡眠失败");
     }
 }
 
 void TriggerSystemHibernate() {
     g_suppressFocusReturn = true;
+    CancelFreezeAndResumeGame();
+    g_backdrop.HideImmediate();
     g_input.StopHaptics();
     g_toast.Dismiss();
     if (!InvokeSetSuspendState(true) && g_cfg.showNotifications) {
-        g_toast.Show(ToastKind::Error, L"未启用休眠功能");
+        g_toast.ShowBanner(IslandIcon::Error, L"未启用休眠功能");
     }
 }
 
 void TriggerSystemShutdown() {
     g_suppressFocusReturn = true;
+    CancelFreezeAndResumeGame();
+    g_backdrop.HideImmediate();
     g_input.StopHaptics();
     g_toast.Dismiss();
 
@@ -301,7 +370,7 @@ void TriggerSystemShutdown() {
     if (!ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF,
                        SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED)) {
         if (g_cfg.showNotifications) {
-            g_toast.Show(ToastKind::Error, L"关机失败");
+            g_toast.ShowBanner(IslandIcon::Error, L"关机失败");
         }
     }
 }
@@ -327,12 +396,13 @@ std::wstring QueryRegistryString(HKEY root, const wchar_t* subkey, const wchar_t
 
 void LaunchSteamBigPicture() {
     g_suppressFocusReturn = true;
+    CancelFreezeAndResumeGame();
 
     HINSTANCE res = ShellExecuteW(
         nullptr, L"open", L"steam://open/bigpicture", nullptr, nullptr, SW_SHOWNORMAL);
     if (reinterpret_cast<INT_PTR>(res) > 32) {
         if (g_cfg.showNotifications) {
-            g_toast.Show(ToastKind::Success, L"Steam 大屏幕");
+            g_toast.ShowBanner(IslandIcon::Check, L"Steam 大屏幕");
         }
         return;
     }
@@ -353,10 +423,10 @@ void LaunchSteamBigPicture() {
         nullptr, L"open", steamExe.c_str(), L"-bigpicture", nullptr, SW_SHOWNORMAL);
     if (reinterpret_cast<INT_PTR>(fbRes) > 32) {
         if (g_cfg.showNotifications) {
-            g_toast.Show(ToastKind::Success, L"Steam 大屏幕");
+            g_toast.ShowBanner(IslandIcon::Check, L"Steam 大屏幕");
         }
     } else if (g_cfg.showNotifications) {
-        g_toast.Show(ToastKind::Error, L"未找到 Steam");
+        g_toast.ShowBanner(IslandIcon::Error, L"未找到 Steam");
     }
 }
 
@@ -386,12 +456,17 @@ void UpdateTimersForCurrentState() {
 void RefreshUiAndTray() {
     ControllerStatus st = g_input.QueryStatus(g_watchdogActive);
     g_ui.UpdateState(g_cfg, st);
-    g_tray.SetTooltip(st.connected ? (L"已连接：" + st.deviceHint) : L"等待手柄连接");
+    std::wstring tip = st.connected ? (L"已连接：" + st.deviceHint) : L"等待手柄连接";
+    if (g_isRecording) tip += L" · 正在录屏";
+    g_tray.SetTooltip(tip);
     UpdateTimersForCurrentState();
 }
 
 void TerminateForegroundGame(DWORD pid, const std::wstring& displayName) {
     g_suppressFocusReturn = true;
+    if (g_hHostWnd) KillTimer(g_hHostWnd, TIMER_FREEZE_GAME);
+    g_pendingFreezeTarget = {};
+
     if (pid == 0 || pid == GetCurrentProcessId()) return;
 
     std::wstring currentExe = QueryProcessExeName(pid);
@@ -402,8 +477,9 @@ void TerminateForegroundGame(DWORD pid, const std::wstring& displayName) {
 
     HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
     if (!hProc) {
+        g_freeze.Resume();
         if (g_cfg.showNotifications) {
-            g_toast.Show(ToastKind::Error, L"结束失败：" + label);
+            g_toast.ShowBanner(IslandIcon::Error, L"结束失败：" + label);
         }
         return;
     }
@@ -411,22 +487,38 @@ void TerminateForegroundGame(DWORD pid, const std::wstring& displayName) {
     BOOL ok = TerminateProcess(hProc, 1);
     CloseHandle(hProc);
 
+    if (ok) g_freeze.ClearIfPidTerminated(pid);
+    else    g_freeze.Resume();
+
     if (g_cfg.showNotifications) {
-        g_toast.Show(ok ? ToastKind::Success : ToastKind::Error,
-                     (ok ? L"已结束 " : L"结束失败：") + label);
+        g_toast.ShowBanner(ok ? IslandIcon::Check : IslandIcon::Error,
+                           (ok ? L"已结束 " : L"结束失败：") + label);
     }
 }
 
 void OpenFileManager() {
-    RememberPreviousForegroundIfExternal();
-    if (g_overlay.IsWindowShown()) {
+    const bool fromOverlay = g_overlay.IsWindowShown();
+    ForegroundTargetInfo target{};
+    if (!fromOverlay) {
+        RememberPreviousForegroundIfExternal();
+        target = CaptureForegroundTarget();
+    }
+
+    g_toast.SetSuppressedByOverlay(true);
+    g_input.ResetOverlayNavState();
+    g_escWasDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+
+    // Show PadCommander first so switching from Overlay never drops Backdrop or resumes game!
+    g_commander.Show();
+    g_backdrop.ShowOnMonitor(g_commander.GetActiveMonitor(), g_commander.GetHwnd());
+
+    if (fromOverlay) {
         g_suppressFocusReturn = true;
         g_overlay.HideImmediate();
         g_suppressFocusReturn = false;
+    } else {
+        ScheduleGameFreezeIfEnabled(target);
     }
-    g_input.ResetOverlayNavState();
-    g_escWasDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-    g_commander.Show();
     UpdateTimersForCurrentState();
 }
 
@@ -439,20 +531,27 @@ void ToggleOverlay() {
         g_overlay.Hide();
     } else {
         RememberPreviousForegroundIfExternal();
+        ForegroundTargetInfo target = CaptureForegroundTarget();
         g_suppressFocusReturn = false;
         g_input.ResetOverlayNavState();
         g_escWasDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-        g_overlay.SetForegroundTarget(CaptureForegroundTarget());
+        g_overlay.SetForegroundTarget(target);
+        g_overlay.SetRecordingState(g_isRecording, g_recStartMs);
+        g_toast.SetSuppressedByOverlay(true);
         PlayHapticIfEnabled(HapticCue::Tick);
         g_overlay.Show();
+        g_backdrop.ShowOnMonitor(g_overlay.GetActiveMonitor(), g_overlay.GetHwnd());
+        ScheduleGameFreezeIfEnabled(target);
     }
     UpdateTimersForCurrentState();
 }
 
 void RequestCleanExit() {
     g_suppressFocusReturn = true;
+    CancelFreezeAndResumeGame();
     g_input.StopHaptics();
     g_toast.Dismiss();
+    g_backdrop.HideImmediate();
     g_commander.HideImmediate();
     g_overlay.HideImmediate();
     PostQuitMessage(0);
@@ -460,11 +559,11 @@ void RequestCleanExit() {
 
 void FireShareCaptureAction(bool isRecord) {
     PlayHapticIfEnabled(isRecord ? HapticCue::DoublePulse : HapticCue::Shutter);
-    // If our Overlay or PadCommander is currently on screen, dismiss & restore game focus FIRST
-    // so we never accidentally capture our own overlay!
     const bool uiWasOpen = g_overlay.IsWindowShown() || g_commander.IsWindowShown();
     if (uiWasOpen) {
         g_suppressFocusReturn = false;
+        CancelFreezeAndResumeGame();
+        g_backdrop.HideImmediate();
         g_commander.HideImmediate();
         g_overlay.HideImmediate();
         SetTimer(g_hHostWnd, isRecord ? TIMER_OVERLAY_REC : TIMER_OVERLAY_SHOT, 110, nullptr);
@@ -539,6 +638,15 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 
     switch (msg) {
+        case WM_APP_VSYNC:
+            VsyncPacer::Instance().AckFrame();
+            g_backdrop.StepAnimation();
+            g_overlay.StepAnimation();
+            g_commander.StepAnimation();
+            g_ui.StepAnimation();
+            g_toast.StepAnimation();
+            return 0;
+
         case WM_INPUT:
             g_input.HandleRawInput(reinterpret_cast<HRAWINPUT>(lParam));
             return 0;
@@ -552,14 +660,20 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 wParam == DBT_DEVICEREMOVECOMPLETE ||
                 wParam == DBT_DEVNODES_CHANGED) {
                 RefreshUiAndTray();
+                g_commander.RefreshIfOnDrives();
             }
             return TRUE;
 
         case WM_POWERBROADCAST:
             if (wParam == PBT_APMSUSPEND) {
                 g_suppressFocusReturn = true;
+                CancelFreezeAndResumeGame();
+                g_isRecording = false;
+                g_recStartMs  = 0;
+                g_overlay.SetRecordingState(false, 0);
                 g_input.StopHaptics();
                 g_toast.Dismiss();
+                g_backdrop.HideImmediate();
                 g_commander.HideImmediate();
                 g_overlay.HideImmediate();
                 g_srcDown[0] = g_srcDown[1] = g_srcDown[2] = false;
@@ -567,6 +681,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 g_shareHeld = false;
                 g_guideHeld = false;
                 KillTimer(hwnd, TIMER_LONG_PRESS);
+                KillTimer(hwnd, TIMER_SHOT_SAVED);
                 UpdateTimersForCurrentState();
                 return TRUE;
             }
@@ -601,17 +716,49 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             RefreshUiAndTray();
             return 0;
 
-        case WM_APP_HOTKEY_DONE:
-            if (g_cfg.showNotifications) {
-                const WORD vk = static_cast<WORD>(wParam);
-                g_toast.Show(ToastKind::Success, vk == VK_F1 ? L"截图 (Alt+F1)" : L"录屏 (Alt+F9)");
+        case WM_APP_HOTKEY_DONE: {
+            const WORD vk = static_cast<WORD>(wParam);
+            if (vk == VK_F1) {
+                if (g_cfg.showNotifications) {
+                    g_toast.ShowBanner(IslandIcon::Camera, L"正在截图", 2000);
+                    SetTimer(hwnd, TIMER_SHOT_SAVED, 520, nullptr);
+                }
+            } else if (vk == VK_F9) {
+                const bool started = (lParam != 0);
+                if (g_cfg.showNotifications) {
+                    if (started) {
+                        g_toast.StartRecordingIsland(g_recStartMs);
+                    } else {
+                        std::wstring msgTxt = g_lastSavedRecDur.empty()
+                            ? L"录屏已保存"
+                            : (L"录屏已保存 · " + g_lastSavedRecDur);
+                        g_toast.StopRecordingIsland(msgTxt);
+                    }
+                }
+                RefreshUiAndTray();
             }
             return 0;
+        }
 
         case WM_TIMER:
             switch (wParam) {
                 case TIMER_HAPTIC_STEP:
                     g_input.OnHapticTimer();
+                    return 0;
+
+                case TIMER_FREEZE_GAME:
+                    KillTimer(hwnd, TIMER_FREEZE_GAME);
+                    if ((g_overlay.IsWindowShown() || g_commander.IsWindowShown()) &&
+                        g_cfg.pauseGameOnOverlay && g_pendingFreezeTarget.pid != 0) {
+                        g_freeze.Freeze(g_pendingFreezeTarget.pid, g_pendingFreezeTarget.exeName);
+                    }
+                    return 0;
+
+                case TIMER_SHOT_SAVED:
+                    KillTimer(hwnd, TIMER_SHOT_SAVED);
+                    if (g_cfg.showNotifications) {
+                        g_toast.ShowBanner(IslandIcon::Check, L"已保存截图", 1500);
+                    }
                     return 0;
 
                 case TIMER_LONG_PRESS:
@@ -690,7 +837,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 g_ui.ShowAndActivate();
                 RefreshUiAndTray();
             } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
-                g_tray.ShowContextMenu(g_cfg.autoStart);
+                g_tray.ShowContextMenu(g_cfg.autoStart, g_isRecording);
             }
             return 0;
 
@@ -724,7 +871,9 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case IDM_TRAY_SHUTDOWN:
                     g_suppressFocusReturn = false;
                     g_input.ResetOverlayNavState();
+                    g_toast.SetSuppressedByOverlay(true);
                     g_overlay.ShowShutdownConfirm();
+                    g_backdrop.ShowOnMonitor(g_overlay.GetActiveMonitor(), g_overlay.GetHwnd());
                     UpdateTimersForCurrentState();
                     return 0;
                 case IDM_TRAY_AUTOSTART:
@@ -744,8 +893,10 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_ENDSESSION:
             if (wParam) {
                 g_suppressFocusReturn = true;
+                CancelFreezeAndResumeGame();
                 g_input.StopHaptics();
                 g_toast.Dismiss();
+                g_backdrop.HideImmediate();
                 g_commander.HideImmediate();
                 g_overlay.HideImmediate();
                 PostQuitMessage(0);
@@ -778,11 +929,8 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     }
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-
-    Gdiplus::GdiplusStartupInput gdipIn{};
-    ULONG_PTR gdipToken = 0;
-    Gdiplus::GdiplusStartup(&gdipToken, &gdipIn, nullptr);
-    GfxUtil::InitSharedResources();
+    g_freeze.Initialize();
+    GpuEngine::Instance().Initialize();
 
     g_cfg = Config::Load();
 
@@ -801,13 +949,15 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
         0, 0, 0, 0, nullptr, nullptr, g_hInst, nullptr);
 
     if (!g_hHostWnd) {
-        GfxUtil::ShutdownSharedResources();
-        Gdiplus::GdiplusShutdown(gdipToken);
+        GpuEngine::Instance().Shutdown();
+        g_freeze.Shutdown();
         CoUninitialize();
         ReleaseMutex(hWorkerMutex);
         CloseHandle(hWorkerMutex);
         return 1;
     }
+
+    VsyncPacer::Instance().Start(g_hHostWnd);
 
     DEV_BROADCAST_DEVICEINTERFACE_W dbi{};
     dbi.dbcc_size       = sizeof(dbi);
@@ -819,15 +969,31 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     g_tray.Initialize(g_hHostWnd);
     g_input.Initialize(g_hHostWnd);
 
+    // Full-screen GPU Obsidian Backdrop behind Overlay & PadCommander
+    g_backdrop.Create(g_hInst, []() {
+        if (g_commander.IsVisible())    g_commander.Hide();
+        else if (g_overlay.IsVisible()) g_overlay.Hide();
+    });
+
     // Settings Window
     UiCallbacks uiCb{};
     uiCb.onConfigChanged = [](const AppConfig& newCfg) {
         const bool turnedOnHaptics = (!g_cfg.enableHaptics && newCfg.enableHaptics);
+        const bool turnedOffNotify = (g_cfg.showNotifications && !newCfg.showNotifications);
+        const bool turnedOnNotify  = (!g_cfg.showNotifications && newCfg.showNotifications);
         g_cfg = newCfg;
         if (!g_cfg.enableHaptics) g_input.StopHaptics();
         else if (turnedOnHaptics) g_input.PlayHaptic(HapticCue::Tick);
+        if (!g_cfg.pauseGameOnOverlay) CancelFreezeAndResumeGame();
+        if (turnedOffNotify) g_toast.Dismiss();
+        else if (turnedOnNotify && g_isRecording) g_toast.StartRecordingIsland(g_recStartMs);
         Config::Save(g_cfg);
         RefreshUiAndTray();
+    };
+    uiCb.onPreviewOverlay = []() {
+        if (!g_overlay.IsVisible()) {
+            ToggleOverlay();
+        }
     };
     uiCb.onMinimizeToTray = []() {
         g_ui.HideToTray();
@@ -851,10 +1017,7 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     ovCb.onHibernate             = []() { TriggerSystemHibernate(); };
     ovCb.onShutdown              = []() { TriggerSystemShutdown(); };
     ovCb.onHaptic                = [](HapticCue cue) { PlayHapticIfEnabled(cue); };
-    ovCb.onClosed                = []() {
-        MaybeRestorePreviousForeground();
-        UpdateTimersForCurrentState();
-    };
+    ovCb.onClosed                = []() { OnFloatingSurfaceClosed(); };
     g_overlay.Create(g_hInst, std::move(ovCb));
 
     // Integrated PadCommander Dual-Pane Gamepad File Manager (MIT)
@@ -862,13 +1025,13 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     cmdCb.onLaunched = [](const std::wstring& name, const std::wstring& /*path*/, bool /*isExe*/, bool ok) {
         if (ok) g_suppressFocusReturn = true;
         if (g_cfg.showNotifications) {
-            g_toast.Show(ok ? ToastKind::Success : ToastKind::Error,
-                         ok ? (L"已启动 " + name) : (L"打开失败：" + name));
+            g_toast.ShowBanner(ok ? IslandIcon::Check : IslandIcon::Error,
+                               ok ? (L"已启动 " + name) : (L"打开失败：" + name));
         }
     };
     cmdCb.onStatusToast = [](const std::wstring& title, bool isError) {
         if (g_cfg.showNotifications) {
-            g_toast.Show(isError ? ToastKind::Error : ToastKind::Success, title);
+            g_toast.ShowBanner(isError ? IslandIcon::Error : IslandIcon::Check, title);
         }
     };
     cmdCb.onPathsChanged = [](const std::wstring& leftDir, const std::wstring& rightDir) {
@@ -879,17 +1042,15 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
         }
     };
     cmdCb.onHaptic = [](HapticCue cue) { PlayHapticIfEnabled(cue); };
-    cmdCb.onClosed = []() {
-        MaybeRestorePreviousForeground();
-        UpdateTimersForCurrentState();
-    };
+    cmdCb.onClosed = []() { OnFloatingSurfaceClosed(); };
     g_commander.SetInitialPaths(g_cfg.leftPaneDir, g_cfg.rightPaneDir);
     g_commander.Create(g_hInst, std::move(cmdCb));
 
+    // Top-Center Dynamic Island
     g_toast.Create(g_hInst);
 
     if (recoveredFromCrash && g_cfg.showNotifications) {
-        g_toast.Show(ToastKind::Success, L"已自动恢复运行");
+        g_toast.ShowBanner(IslandIcon::Check, L"已自动恢复运行");
     }
 
     if (!startMinimized) {
@@ -903,10 +1064,13 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
         DispatchMessageW(&msg);
     }
 
+    g_freeze.Shutdown();
     g_toast.Destroy();
     g_commander.Destroy();
     g_overlay.Destroy();
+    g_backdrop.Destroy();
     g_ui.Destroy();
+    VsyncPacer::Instance().Stop();
     g_input.Shutdown();
     g_tray.Shutdown();
     WTSUnRegisterSessionNotification(g_hHostWnd);
@@ -917,9 +1081,7 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     DestroyWindow(g_hHostWnd);
     g_hHostWnd = nullptr;
 
-    // Destroy shared GDI+ FontFamily & StringFormats strictly BEFORE GdiplusShutdown
-    GfxUtil::ShutdownSharedResources();
-    Gdiplus::GdiplusShutdown(gdipToken);
+    GpuEngine::Instance().Shutdown();
     CoUninitialize();
     ReleaseMutex(hWorkerMutex);
     CloseHandle(hWorkerMutex);

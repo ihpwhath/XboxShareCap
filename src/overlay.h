@@ -3,6 +3,7 @@
 #include "common.h"
 #include "spring.h"
 #include "audio_control.h"
+#include "gpu_ui.h"
 
 #include <functional>
 #include <string>
@@ -27,14 +28,14 @@ struct OverlayCallbacks {
     std::function<void()>                           onClosed;
 };
 
-// Apple-grade dark floating HUD triggered by the Xbox Guide button.
-// Features 120Hz iOS damped spring physics, specular glass rim lighting, liquid gliding
-// selection pills, live WASAPI volume pill (LB/RB/X/mouse-scrub/wheel), real foreground
-// focus takeover, click-outside auto-dismiss, and safe Power (Sleep/Hibernate/Shutdown) controls.
+// Apple-grade GPU-accelerated Floating Control HUD triggered by the Xbox Guide button.
+// Rendered via Direct3D 11 + Direct2D 1.1 + DirectWrite + DirectComposition locked to
+// native display VSync (60/120/144/240Hz). Supports live recording state, WASAPI volume,
+// pearlescent gliding focus pill, kill-game guard, and Power (Sleep/Hibernate/Shutdown).
 class OverlayWindow {
 public:
     OverlayWindow() = default;
-    ~OverlayWindow();
+    ~OverlayWindow() { Destroy(); }
 
     bool Create(HINSTANCE hInst, OverlayCallbacks cb);
     void Destroy();
@@ -42,12 +43,17 @@ public:
     void Show();
     void ShowPowerMenu();
     void ShowShutdownConfirm();
-    void Hide();          // Smooth iOS spring close animation
-    void HideImmediate(); // Instant hide (before screenshot / suspend / commander)
-    bool IsVisible() const { return m_visible && !m_closing; }
-    bool IsWindowShown() const { return m_visible; }
+    void Hide();          // Smooth iOS spring dismiss
+    void HideImmediate(); // Instant hide (before capture / suspend / PadCommander)
+    void StepAnimation();
+
+    bool     IsVisible() const { return m_visible && !m_closing; }
+    bool     IsWindowShown() const { return m_visible; }
+    HWND     GetHwnd() const { return m_hwnd; }
+    HMONITOR GetActiveMonitor() const { return m_activeMon; }
 
     void SetForegroundTarget(const ForegroundTargetInfo& target);
+    void SetRecordingState(bool recording, ULONGLONG recStartMs);
 
     void HandleNav(OverlayNavKey key);
     void HandleBack();
@@ -88,13 +94,12 @@ private:
 
     void ShowInternal(Mode startMode);
     void PositionOnActiveMonitor();
-    void EnsureBackbuffer(int w, int h);
-    void ReleaseBackbuffer();
-    void EnsureCachedIcon(int pxSize);
-    void StartAnimTimer();
-    void OnAnimTick();
+    void EnsureFonts();
+    void ReleaseFonts();
+    void SetAnimating(bool on);
     void FinishHide();
-    void RenderLayered();
+    void Render();
+
     int  HitTestButton(int x, int y) const;
     void AdjustVolume(float delta01);
     void SetVolumeFromMouseX(int mouseX);
@@ -107,12 +112,28 @@ private:
 
     HWND                 m_hwnd        = nullptr;
     HINSTANCE            m_hInst       = nullptr;
+    HMONITOR             m_activeMon   = nullptr;
+    GpuSurface           m_surf;
     UINT                 m_dpi         = 96;
     float                m_scale       = 1.0f;
+    float                m_fontScale   = 0.0f;
+
+    IDWriteTextFormat*   m_fmtTitle    = nullptr;
+    IDWriteTextFormat*   m_fmtClock    = nullptr;
+    IDWriteTextFormat*   m_fmtRecPill  = nullptr;
+    IDWriteTextFormat*   m_fmtLabel    = nullptr;
+    IDWriteTextFormat*   m_fmtVol      = nullptr;
+    IDWriteTextFormat*   m_fmtDlgTitle = nullptr;
+    IDWriteTextFormat*   m_fmtDlgBtn   = nullptr;
+
     bool                 m_visible     = false;
     bool                 m_closing     = false;
-    bool                 m_animActive  = false;
+    bool                 m_animating   = false;
     ULONGLONG            m_showTickMs  = 0;
+
+    bool                 m_isRecording = false;
+    ULONGLONG            m_recStartMs  = 0;
+
     Mode                 m_mode        = Mode::MainMenu;
     int                  m_selected    = 0;
     int                  m_confirmSel  = 0;
@@ -123,21 +144,10 @@ private:
     bool                 m_volHover    = false;
     bool                 m_volDragging = false;
 
-    // Live WASAPI system volume state
     SystemVolumeControl::State m_volState{};
     RECT                 m_volMuteRect{};
     RECT                 m_volTrackRect{};
 
-    // Persistent reusable 32-bit ARGB backbuffer & icon cache (zero per-frame allocation)
-    HDC                  m_memDC       = nullptr;
-    HBITMAP              m_hBmp        = nullptr;
-    HGDIOBJ              m_oldBmp      = nullptr;
-    int                  m_bufW        = 0;
-    int                  m_bufH        = 0;
-    void*                m_iconBmp     = nullptr; // Gdiplus::Bitmap*
-    int                  m_iconPx      = 0;
-
-    // iOS-style damped spring animation states
     AnimClock            m_clock{};
     Spring               m_openSpring{};
     Spring               m_selSpring{};

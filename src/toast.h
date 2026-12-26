@@ -2,61 +2,86 @@
 
 #include "common.h"
 #include "spring.h"
+#include "gpu_ui.h"
 
 #include <string>
 
-enum class ToastKind : int {
-    Success = 0,
-    Error   = 1,
+enum class IslandIcon : int {
+    EmeraldDot = 0,
+    Camera     = 1,
+    Recording  = 2,
+    Check      = 3,
+    Error      = 4,
 };
 
-// iOS Dynamic Island-inspired dark floating pill notification (WS_EX_NOACTIVATE).
-// Features persistent zero-allocation DIB backbuffer and 120Hz spring entrance/exit.
+// Authentic iPhone-style Dynamic Island anchored at top-center of the active monitor.
+// GPU-accelerated (Direct2D + DirectComposition + VSync 120/144/240Hz) with liquid spring
+// width/height morphing, live breathing recording indicator, and zero-obstruction click-through.
 class ToastWindow {
 public:
     ToastWindow() = default;
-    ~ToastWindow();
+    ~ToastWindow() { Destroy(); }
 
     bool Create(HINSTANCE hInst);
     void Destroy();
 
-    void Show(ToastKind kind, const std::wstring& title);
+    // Show a transient Dynamic Island banner (e.g., "正在截图", "已保存截图", "录屏已保存 · 00:14")
+    void ShowBanner(IslandIcon icon, const std::wstring& title, UINT holdMs = 1800);
+
+    // Live Recording Dynamic Island lifecycle:
+    // Expands smoothly to "● 正在录屏  00:00", then morphs down to an unobtrusive mini pill "● 00:14"
+    void StartRecordingIsland(ULONGLONG recStartMs);
+    void StopRecordingIsland(const std::wstring& savedSummary);
+    void SetSuppressedByOverlay(bool suppressed);
+
     void Dismiss();
+    void StepAnimation();
+
+    bool IsAnimating() const { return m_animating; }
 
 private:
-    enum class Phase : int {
-        Hidden  = 0,
-        Enter   = 1,
-        Hold    = 2,
-        Exit    = 3,
+    enum class State : int {
+        Hidden            = 0,
+        BannerExpand      = 1,
+        BannerHold        = 2,
+        RecExpanded       = 3,
+        RecMini           = 4,
+        Closing           = 5,
     };
 
     static LRESULT CALLBACK WndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT WndProc(UINT msg, WPARAM wParam, LPARAM lParam);
 
-    float S(float logicalPx) const { return logicalPx * (static_cast<float>(m_dpi) / 96.0f); }
-    int   Si(float logicalPx) const { return static_cast<int>(S(logicalPx) + 0.5f); }
+    float S(float px) const { return px * m_scale; }
+    int   Si(float px) const { return static_cast<int>(S(px) + 0.5f); }
 
-    void EnsureBackbuffer(int w, int h);
-    void ReleaseBackbuffer();
-    void UpdatePositionAndRender();
-    void OnAnimTick();
+    void PositionOnActiveMonitor();
+    void EnsureFonts();
+    void ReleaseFonts();
+    void SetAnimating(bool on);
+    void Render();
 
-    HWND         m_hwnd        = nullptr;
-    UINT         m_dpi         = 96;
-    Phase        m_phase       = Phase::Hidden;
-    ToastKind    m_kind        = ToastKind::Success;
-    std::wstring m_title;
-    ULONGLONG    m_holdStartMs = 0;
+    HWND               m_hwnd        = nullptr;
+    GpuSurface         m_surf;
+    UINT               m_dpi         = 96;
+    float              m_scale       = 1.0f;
+    float              m_fontScale   = 0.0f;
 
-    // Persistent 32-bit ARGB backbuffer
-    HDC          m_memDC       = nullptr;
-    HBITMAP      m_hBmp        = nullptr;
-    HGDIOBJ      m_oldBmp      = nullptr;
-    int          m_bufW        = 0;
-    int          m_bufH        = 0;
+    IDWriteTextFormat* m_fmtTitle    = nullptr;
+    IDWriteTextFormat* m_fmtTimer    = nullptr;
 
-    AnimClock    m_clock{};
-    Spring       m_popSpring{};
-    RECT         m_workArea{0, 0, 1920, 1080};
+    State              m_state       = State::Hidden;
+    IslandIcon         m_icon        = IslandIcon::EmeraldDot;
+    std::wstring       m_title;
+    bool               m_recording   = false;
+    bool               m_suppressed  = false;
+    ULONGLONG          m_recStartMs  = 0;
+    ULONGLONG          m_pulseZeroMs = 0;
+
+    AnimClock          m_clock{};
+    Spring             m_openSpring{};  // [0..1] scale/opacity/rise
+    Spring             m_wSpring{};     // logical pill width (smooth liquid morph!)
+    Spring             m_hSpring{};     // logical pill height
+    Spring             m_contentFade{}; // smooth content fade-in
+    bool               m_animating   = false;
 };

@@ -21,36 +21,38 @@
 // Application identity
 inline constexpr wchar_t APP_NAME[]         = L"XboxShareCap";
 inline constexpr wchar_t APP_TITLE[]        = L"XboxShareCap";
-inline constexpr wchar_t APP_VERSION[]      = L"4.0.0";
+inline constexpr wchar_t APP_VERSION[]      = L"5.0.0";
 inline constexpr wchar_t WATCHDOG_MUTEX[]   = L"Local\\XboxShareCap_Watchdog_SingleInstance_v1";
 inline constexpr wchar_t WORKER_MUTEX[]     = L"Local\\XboxShareCap_Worker_SingleInstance_v1";
 inline constexpr wchar_t SHOW_UI_MSG_NAME[] = L"XboxShareCap_ShowSettingsWindow_v1";
 
 // Custom window messages (main worker window)
 enum AppMessages : UINT {
-    WM_APP_TRAY              = WM_APP + 1,
-    WM_APP_SHARE_STATE       = WM_APP + 2,  // WPARAM: 1=down 0=up, LPARAM: InputSource
-    WM_APP_DEVICE_REFRESH    = WM_APP + 3,
-    WM_APP_REINIT_INPUT      = WM_APP + 4,
-    WM_APP_GUIDE_STATE       = WM_APP + 5,  // WPARAM: 1=down 0=up, LPARAM: InputSource
+    WM_APP_TRAY           = WM_APP + 1,
+    WM_APP_SHARE_STATE    = WM_APP + 2,  // WPARAM: 1=down 0=up, LPARAM: InputSource
+    WM_APP_DEVICE_REFRESH = WM_APP + 3,
+    WM_APP_REINIT_INPUT   = WM_APP + 4,
+    WM_APP_GUIDE_STATE    = WM_APP + 5,  // WPARAM: 1=down 0=up, LPARAM: InputSource
+    WM_APP_HOTKEY_DONE    = WM_APP + 10, // WPARAM: VK_F1 or VK_F9
+    WM_APP_VSYNC          = WM_APP + 11, // Native DwmFlush VSync animation tick
 };
 
 // Timer IDs
 enum AppTimers : UINT_PTR {
-    TIMER_LONG_PRESS         = 1001,
-    TIMER_XINPUT_POLL        = 1002,
-    TIMER_RESUME_REINIT_1    = 1003,
-    TIMER_RESUME_REINIT_2    = 1004,
-    TIMER_UI_REFRESH         = 1005,
-    TIMER_UI_ANIM            = 1006,
-    TIMER_OVERLAY_POLL       = 1007,
-    TIMER_OVERLAY_SHOT       = 1008,
-    TIMER_OVERLAY_CLOCK      = 1009,
-    TIMER_OVERLAY_ANIM       = 1010,
-    TIMER_TOAST_ANIM         = 1011,
-    TIMER_COMMANDER_ANIM     = 1012,
-    TIMER_OVERLAY_REC        = 1013,
-    TIMER_HAPTIC_STEP        = 1014,
+    TIMER_LONG_PRESS      = 1001,
+    TIMER_XINPUT_POLL     = 1002,
+    TIMER_RESUME_REINIT_1 = 1003,
+    TIMER_RESUME_REINIT_2 = 1004,
+    TIMER_UI_REFRESH      = 1005,
+    TIMER_OVERLAY_POLL    = 1007,
+    TIMER_OVERLAY_SHOT    = 1008,
+    TIMER_OVERLAY_CLOCK   = 1009,
+    TIMER_TOAST_HOLD      = 1011,
+    TIMER_OVERLAY_REC     = 1013,
+    TIMER_HAPTIC_STEP     = 1014,
+    TIMER_FREEZE_GAME     = 1015,
+    TIMER_SHOT_SAVED      = 1016,
+    TIMER_TOAST_PULSE     = 1017,
 };
 
 enum OverlayNavKey : int {
@@ -68,11 +70,11 @@ enum OverlayNavKey : int {
 };
 
 enum class HapticCue : int {
-    Tick        = 0, // Ultra-crisp 14ms navigation detent
-    Confirm     = 1, // Crisp 22ms action press
-    Shutter     = 2, // Camera shutter click for Alt+F1 screenshot
-    DoublePulse = 3, // Distinct double-tap for Alt+F9 recording toggle
-    Warning     = 4, // Low-frequency thump for destructive confirmation (Kill Game / Shutdown)
+    Tick        = 0,
+    Confirm     = 1,
+    Shutter     = 2,
+    DoublePulse = 3,
+    Warning     = 4,
 };
 
 enum InputSource : int {
@@ -82,20 +84,21 @@ enum InputSource : int {
 };
 
 enum FallbackMode : int {
-    FALLBACK_NONE      = 0,  // Share button only (default)
-    FALLBACK_VIEW_MENU = 1,  // View + Menu combo via XInput
-    FALLBACK_GUIDE     = 2,  // Xbox Guide button via XInputGetStateEx (ordinal 100)
+    FALLBACK_NONE      = 0,
+    FALLBACK_VIEW_MENU = 1,
+    FALLBACK_GUIDE     = 2,
 };
 
 struct AppConfig {
     bool         enableLongPressRec = true;  // Long press Share -> NVIDIA Alt+F9
+    bool         pauseGameOnOverlay = true;  // Freeze foreground single-player game while HUD/Commander is open
     bool         autoStart          = false; // HKCU Run (default OFF)
-    bool         showNotifications  = true;  // Minimal dark floating toast
-    bool         enableHaptics      = true;  // Subtle Apple-Taptic-style controller micro-haptics
-    int          longPressMs        = 600;   // Threshold for long press
+    bool         showNotifications  = true;  // Dynamic Island toast
+    bool         enableHaptics      = true;  // Xbox controller Taptic-style micro-haptics
+    int          longPressMs        = 600;   // 400 / 600 / 800 / 1000 ms
     int          fallbackMode       = FALLBACK_NONE;
-    std::wstring leftPaneDir;                // Persisted PadCommander left pane path
-    std::wstring rightPaneDir;               // Persisted PadCommander right pane path
+    std::wstring leftPaneDir;
+    std::wstring rightPaneDir;
 };
 
 struct ControllerStatus {
@@ -118,10 +121,7 @@ inline DWORD GetRealWindowsBuild() {
     if (!fn) return 0;
     OSVERSIONINFOW osvi{};
     osvi.dwOSVersionInfoSize = sizeof(osvi);
-    if (fn(&osvi) == 0) {
-        return osvi.dwBuildNumber;
-    }
-    return 0;
+    return (fn(&osvi) == 0) ? osvi.dwBuildNumber : 0;
 }
 
 inline std::wstring GetExePath() {

@@ -67,7 +67,7 @@ void TrayManager::SetTooltip(const std::wstring& tooltipExtra) {
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-void TrayManager::ShowContextMenu(bool autoStartEnabled) {
+void TrayManager::ShowContextMenu(bool autoStartEnabled, bool isRecording) {
     if (!m_hwnd) return;
 
     HMENU menu = CreatePopupMenu();
@@ -86,8 +86,9 @@ void TrayManager::ShowContextMenu(bool autoStartEnabled) {
     AppendMenuW(menu, MF_STRING, IDM_TRAY_FILE_MANAGER,   L"文件管理 (PadCommander)");
     AppendMenuW(menu, MF_STRING, IDM_TRAY_STEAM_BP,       L"Steam 大屏幕模式");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_SCREENSHOT,     L"截图 (Alt+F1)");
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_TOGGLE_REC,     L"录屏 (Alt+F9)");
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_SCREENSHOT,     L"立即截图");
+    AppendMenuW(menu, MF_STRING | (isRecording ? MF_CHECKED : MF_UNCHECKED),
+                IDM_TRAY_TOGGLE_REC, isRecording ? L"停止录屏" : L"开始录屏");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     if (pwrMenu) {
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(pwrMenu), L"电源");
