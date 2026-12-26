@@ -36,6 +36,7 @@ private:
         RowToggleRec,
         RowToggleAutoStart,
         RowToggleNotify,
+        RowToggleHaptics,
         RowToggleAdvanced,
         SegFbNone,
         SegFbViewMenu,
@@ -93,10 +94,11 @@ private:
 
     // 120Hz iOS spring animations
     AnimClock        m_clock{};
-    Spring           m_toggleSpring[3]{};
+    Spring           m_toggleSpring[4]{};
     Spring           m_advSpring{};
     Spring           m_segSpring{};
-    Spring           m_btnPress[2]{}; // 0 = Exit, 1 = HideToTray
+    Spring           m_btnPress[2]{};
+    Spring           m_winAlphaSpring{};
     bool             m_animActive   = false;
     int              m_lastWinH     = 0;
 

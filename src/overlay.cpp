@@ -1,4 +1,5 @@
 #include "overlay.h"
+#include "gfx_cache.h"
 
 #include <gdiplus.h>
 #include <algorithm>
@@ -8,26 +9,28 @@
 namespace {
 
 constexpr wchar_t OVERLAY_WND_CLASS[] = L"XboxShareCap_MinimalOverlayWnd";
-constexpr float   OV_PAD              = 34.0f; // Generous headroom for spring slide, scale overshoot & shadow
+constexpr float   OV_PAD              = 34.0f;
 constexpr float   OV_PANEL_W          = 860.0f;
 constexpr float   OV_PANEL_H          = 182.0f;
 constexpr float   OV_LOGICAL_W        = OV_PANEL_W + OV_PAD * 2.0f;
 constexpr float   OV_LOGICAL_H        = OV_PANEL_H + OV_PAD * 2.0f;
 
 // Apple-grade Neutral Dark Material + Xbox Green Accent Palette
-const Gdiplus::Color OV_BG_TOP      (248,  25,  27,  31); // Subtle top luminance
-const Gdiplus::Color OV_BG_BOT      (248,  16,  17,  20); // Deep dark neutral bottom
-const Gdiplus::Color OV_RIM_TOP     ( 42, 255, 255, 255); // Specular glass top edge
+const Gdiplus::Color OV_BG_TOP      (248,  25,  27,  31);
+const Gdiplus::Color OV_BG_BOT      (248,  16,  17,  20);
+const Gdiplus::Color OV_RIM_TOP     ( 42, 255, 255, 255);
 const Gdiplus::Color OV_RIM_BOT     ( 10, 255, 255, 255);
 const Gdiplus::Color OV_BORDER      (235,  46,  50,  58);
 const Gdiplus::Color OV_TILE_BG     (255,  28,  30,  35);
 const Gdiplus::Color OV_TILE_SEL    (255,  24,  44,  31);
+const Gdiplus::Color OV_VOL_PILL_BG (255,  29,  31,  37);
+const Gdiplus::Color OV_VOL_TRACK   (255,  48,  52,  60);
 const Gdiplus::Color OV_DIVIDER     ( 26, 255, 255, 255);
 
 const Gdiplus::Color OV_TEXT_PRI    (255, 246, 247, 250);
 const Gdiplus::Color OV_TEXT_SEC    (255, 154, 160, 170);
 
-const Gdiplus::Color OV_GREEN       (255,  34, 197,  94); // #22C55E
+const Gdiplus::Color OV_GREEN       (255,  34, 197,  94);
 const Gdiplus::Color OV_RED         (255, 232,  74,  74);
 const Gdiplus::Color OV_RED_BG      (255,  54,  24,  26);
 
@@ -69,29 +72,42 @@ void OvDrawRoundRect(Gdiplus::Graphics& g, const Gdiplus::Pen& pen,
     g.DrawPath(&pen, &p);
 }
 
-UINT QueryOvMonitorDpi(HMONITOR mon) {
-    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-    HMODULE hShcore = LoadLibraryW(L"shcore.dll");
-    if (hShcore) {
-        auto fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(hShcore, "GetDpiForMonitor"));
-        UINT dx = 96, dy = 96;
-        if (fn && SUCCEEDED(fn(mon, 0, &dx, &dy)) && dx >= 72) {
-            FreeLibrary(hShcore);
-            return dx;
-        }
-        FreeLibrary(hShcore);
-    }
-    HDC hdc = GetDC(nullptr);
-    UINT d = hdc ? static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSX)) : 96;
-    if (hdc) ReleaseDC(nullptr, hdc);
-    return d >= 72 ? d : 96;
-}
-
 const wchar_t* WeekdayNameZh(WORD wDayOfWeek) {
     static const wchar_t* kDays[7] = { L"周日", L"周一", L"周二", L"周三", L"周四", L"周五", L"周六" };
     return (wDayOfWeek < 7) ? kDays[wDayOfWeek] : L"";
 }
 
+void DrawSpeakerIcon(Gdiplus::Graphics& g, float cx, float cy, float s, float level, bool muted, const Gdiplus::Color& col) {
+    Gdiplus::Pen pen(col, std::max(1.5f, s * 0.095f));
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+
+    // Minimalist SF-Symbols speaker cone
+    Gdiplus::PointF cone[6] = {
+        { cx - s * 0.36f, cy - s * 0.14f },
+        { cx - s * 0.16f, cy - s * 0.14f },
+        { cx + s * 0.04f, cy - s * 0.32f },
+        { cx + s * 0.04f, cy + s * 0.32f },
+        { cx - s * 0.16f, cy + s * 0.14f },
+        { cx - s * 0.36f, cy + s * 0.14f },
+    };
+    Gdiplus::SolidBrush fill(col);
+    g.FillPolygon(&fill, cone, 6);
+
+    if (muted || level <= 0.005f) {
+        float x0 = cx + s * 0.16f, r = s * 0.14f;
+        g.DrawLine(&pen, x0, cy - r, x0 + r * 1.9f, cy + r);
+        g.DrawLine(&pen, x0 + r * 1.9f, cy - r, x0, cy + r);
+    } else {
+        float r1 = s * 0.22f;
+        g.DrawArc(&pen, cx - r1 * 0.15f, cy - r1, r1 * 1.7f, r1 * 2.0f, -48.0f, 96.0f);
+        if (level > 0.45f) {
+            float r2 = s * 0.36f;
+            g.DrawArc(&pen, cx - r2 * 0.25f, cy - r2, r2 * 1.8f, r2 * 2.0f, -48.0f, 96.0f);
+        }
+    }
+}
 
 void DrawCameraIcon(Gdiplus::Graphics& g, float cx, float cy, float s, const Gdiplus::Color& col) {
     Gdiplus::Pen pen(col, std::max(1.6f, s * 0.085f));
@@ -166,18 +182,15 @@ void DrawKillGameIcon(Gdiplus::Graphics& g, float cx, float cy, float s, const G
     g.DrawLine(&pen, cx + xr, xcy - xr, cx - xr, xcy + xr);
 }
 
-// Clean SF-Symbols-inspired Power Icon (open ring + vertical stem)
 void DrawPowerIcon(Gdiplus::Graphics& g, float cx, float cy, float s, const Gdiplus::Color& col) {
     Gdiplus::Pen pen(col, std::max(1.8f, s * 0.09f));
     pen.SetStartCap(Gdiplus::LineCapRound);
     pen.SetEndCap(Gdiplus::LineCapRound);
     const float r = s * 0.36f;
-    // Open arc from -52 deg to +232 deg (leaves crisp gap at top)
     g.DrawArc(&pen, cx - r, cy - r + s * 0.04f, r * 2.0f, r * 2.0f, -52.0f, 284.0f);
     g.DrawLine(&pen, cx, cy - r - s * 0.06f, cx, cy + s * 0.02f);
 }
 
-// Clean crescent moon icon for Sleep
 void DrawMoonIcon(Gdiplus::Graphics& g, float cx, float cy, float s, const Gdiplus::Color& col) {
     Gdiplus::Pen pen(col, std::max(1.7f, s * 0.085f));
     pen.SetStartCap(Gdiplus::LineCapRound);
@@ -187,14 +200,12 @@ void DrawMoonIcon(Gdiplus::Graphics& g, float cx, float cy, float s, const Gdipl
     g.DrawArc(&pen, cx - r * 0.52f, cy - r * 1.10f, r * 1.65f, r * 1.65f, 118.0f, -112.0f);
 }
 
-
 void DrawHibernateCleanIcon(Gdiplus::Graphics& g, float cx, float cy, float s, const Gdiplus::Color& col) {
     Gdiplus::Pen pen(col, std::max(1.7f, s * 0.085f));
     pen.SetStartCap(Gdiplus::LineCapRound);
     pen.SetEndCap(Gdiplus::LineCapRound);
     const float r = s * 0.38f;
     g.DrawEllipse(&pen, cx - r, cy - r, r * 2.0f, r * 2.0f);
-    // Horizontal hibernate bar + downward save arrow
     g.DrawLine(&pen, cx, cy - s * 0.16f, cx, cy + s * 0.10f);
     g.DrawLine(&pen, cx - s * 0.11f, cy + s * 0.01f, cx, cy + s * 0.12f);
     g.DrawLine(&pen, cx + s * 0.11f, cy + s * 0.01f, cx, cy + s * 0.12f);
@@ -239,7 +250,6 @@ bool OverlayWindow::Create(HINSTANCE hInst, OverlayCallbacks cb) {
     wc.lpszClassName = OVERLAY_WND_CLASS;
     RegisterClassExW(&wc);
 
-    // Real focusable topmost layered window so focus-aware games pause/ignore controller input
     m_hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
         OVERLAY_WND_CLASS,
@@ -329,7 +339,7 @@ void OverlayWindow::PositionOnActiveMonitor() {
     HWND fg = GetForegroundWindow();
     HMONITOR mon = fg ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
                       : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    m_dpi = QueryOvMonitorDpi(mon);
+    m_dpi = GfxUtil::GetMonitorDpiCached(mon);
 
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
@@ -358,6 +368,37 @@ void OverlayWindow::StartAnimTimer() {
     }
 }
 
+void OverlayWindow::EmitHaptic(HapticCue cue) {
+    if (m_cb.onHaptic) m_cb.onHaptic(cue);
+}
+
+void OverlayWindow::AdjustVolume(float delta01) {
+    if (!m_volState.available) return;
+    m_volState         = SystemVolumeControl::Step(delta01);
+    m_volSpring.target = m_volState.muted ? 0.0f : m_volState.level;
+    EmitHaptic(HapticCue::Tick);
+    StartAnimTimer();
+}
+
+void OverlayWindow::SetVolumeFromMouseX(int mouseX) {
+    if (!m_volState.available) return;
+    const int w = m_volTrackRect.right - m_volTrackRect.left;
+    if (w <= 0) return;
+    float t = static_cast<float>(mouseX - m_volTrackRect.left) / static_cast<float>(w);
+    t = std::max(0.0f, std::min(1.0f, t));
+    m_volState         = SystemVolumeControl::SetLevel(t);
+    m_volSpring.target = m_volState.muted ? 0.0f : m_volState.level;
+    StartAnimTimer();
+}
+
+void OverlayWindow::ToggleMute() {
+    if (!m_volState.available) return;
+    m_volState         = SystemVolumeControl::ToggleMute();
+    m_volSpring.target = m_volState.muted ? 0.0f : m_volState.level;
+    EmitHaptic(HapticCue::Tick);
+    StartAnimTimer();
+}
+
 void OverlayWindow::ShowInternal(Mode startMode) {
     if (!m_hwnd) return;
 
@@ -367,14 +408,20 @@ void OverlayWindow::ShowInternal(Mode startMode) {
         m_openSpring.Snap(0.0f);
         m_openSpring.velocity = 1.8f;
     }
-    m_visible    = true;
-    m_closing    = false;
-    m_mode       = startMode;
-    m_selected   = 0;
-    m_confirmSel = 0;
-    m_powerSel   = 0;
-    m_hoverIdx   = -1;
-    m_downIdx    = -1;
+    m_visible     = true;
+    m_closing     = false;
+    m_showTickMs  = GetTickCount64();
+    m_mode        = startMode;
+    m_selected    = 0;
+    m_confirmSel  = 0;
+    m_powerSel    = 0;
+    m_hoverIdx    = -1;
+    m_downIdx     = -1;
+    m_volHover    = false;
+    m_volDragging = false;
+
+    m_volState = SystemVolumeControl::Query();
+    m_volSpring.Snap(m_volState.muted ? 0.0f : m_volState.level);
 
     m_openSpring.target = 1.0f;
     m_selSpring.Snap(0.0f);
@@ -412,6 +459,7 @@ void OverlayWindow::Hide() {
     m_closing           = true;
     m_downIdx           = -1;
     m_hoverIdx          = -1;
+    m_volDragging       = false;
     m_openSpring.target = 0.0f;
     StartAnimTimer();
 }
@@ -424,12 +472,13 @@ void OverlayWindow::HideImmediate() {
 void OverlayWindow::FinishHide() {
     if (!m_hwnd) return;
     const bool wasVisible = m_visible;
-    m_visible    = false;
-    m_closing    = false;
-    m_animActive = false;
-    m_mode       = Mode::MainMenu;
-    m_downIdx    = -1;
-    m_hoverIdx   = -1;
+    m_visible     = false;
+    m_closing     = false;
+    m_animActive  = false;
+    m_volDragging = false;
+    m_mode        = Mode::MainMenu;
+    m_downIdx     = -1;
+    m_hoverIdx    = -1;
     KillTimer(m_hwnd, TIMER_OVERLAY_CLOCK);
     KillTimer(m_hwnd, TIMER_OVERLAY_ANIM);
     ShowWindow(m_hwnd, SW_HIDE);
@@ -444,10 +493,11 @@ void OverlayWindow::SetForegroundTarget(const ForegroundTargetInfo& target) {
 
 void OverlayWindow::HandleBack() {
     if (!IsVisible()) return;
+    EmitHaptic(HapticCue::Tick);
     if (m_mode == Mode::ConfirmShutdown) {
-        m_mode       = Mode::PowerMenu;
-        m_hoverIdx   = -1;
-        m_downIdx    = -1;
+        m_mode     = Mode::PowerMenu;
+        m_hoverIdx = -1;
+        m_downIdx  = -1;
         m_modeSpring.Snap(0.75f);
         m_modeSpring.target = 1.0f;
         StartAnimTimer();
@@ -466,10 +516,16 @@ void OverlayWindow::HandleBack() {
 void OverlayWindow::HandleNav(OverlayNavKey key) {
     if (!IsVisible()) return;
 
+    // LB / RB / X work in ANY overlay mode for instant couch volume & mute control!
+    if (key == OVNAV_LB) { AdjustVolume(-0.05f); return; }
+    if (key == OVNAV_RB) { AdjustVolume(+0.05f); return; }
+    if (key == OVNAV_X)  { ToggleMute();         return; }
+
     if (m_mode == Mode::ConfirmKill || m_mode == Mode::ConfirmShutdown) {
         if (key == OVNAV_LEFT || key == OVNAV_RIGHT) {
             m_confirmSel = 1 - m_confirmSel;
             m_confirmSpring.target = static_cast<float>(m_confirmSel);
+            EmitHaptic(HapticCue::Tick);
             StartAnimTimer();
         } else if (key == OVNAV_A) {
             if (m_mode == Mode::ConfirmKill) ExecuteConfirmKillAction(m_confirmSel);
@@ -485,11 +541,13 @@ void OverlayWindow::HandleNav(OverlayNavKey key) {
             m_powerSel = (m_powerSel - 1 + PWR_COUNT) % PWR_COUNT;
             m_powerSpring.target = static_cast<float>(m_powerSel);
             for (int i = 0; i < PWR_COUNT; ++i) m_powerFocus[i].target = (i == m_powerSel) ? 1.0f : 0.0f;
+            EmitHaptic(HapticCue::Tick);
             StartAnimTimer();
         } else if (key == OVNAV_RIGHT) {
             m_powerSel = (m_powerSel + 1) % PWR_COUNT;
             m_powerSpring.target = static_cast<float>(m_powerSel);
             for (int i = 0; i < PWR_COUNT; ++i) m_powerFocus[i].target = (i == m_powerSel) ? 1.0f : 0.0f;
+            EmitHaptic(HapticCue::Tick);
             StartAnimTimer();
         } else if (key == OVNAV_A) {
             m_pressSpring.value    = 0.93f;
@@ -512,12 +570,14 @@ void OverlayWindow::HandleNav(OverlayNavKey key) {
             m_selected = (m_selected - 1 + ACT_COUNT) % ACT_COUNT;
             m_selSpring.target = static_cast<float>(m_selected);
             for (int i = 0; i < ACT_COUNT; ++i) m_tileFocus[i].target = (i == m_selected) ? 1.0f : 0.0f;
+            EmitHaptic(HapticCue::Tick);
             StartAnimTimer();
             break;
         case OVNAV_RIGHT:
             m_selected = (m_selected + 1) % ACT_COUNT;
             m_selSpring.target = static_cast<float>(m_selected);
             for (int i = 0; i < ACT_COUNT; ++i) m_tileFocus[i].target = (i == m_selected) ? 1.0f : 0.0f;
+            EmitHaptic(HapticCue::Tick);
             StartAnimTimer();
             break;
         case OVNAV_A:
@@ -537,18 +597,22 @@ void OverlayWindow::HandleNav(OverlayNavKey key) {
 void OverlayWindow::ExecuteMainAction(int idx) {
     switch (idx) {
         case ACT_SCREENSHOT:
+            EmitHaptic(HapticCue::Shutter);
             HideImmediate();
             if (m_cb.onScreenshot) m_cb.onScreenshot();
             break;
         case ACT_RECORD:
+            EmitHaptic(HapticCue::DoublePulse);
             HideImmediate();
             if (m_cb.onToggleRecording) m_cb.onToggleRecording();
             break;
         case ACT_STEAM_BP:
+            EmitHaptic(HapticCue::Confirm);
             HideImmediate();
             if (m_cb.onLaunchSteamBigPicture) m_cb.onLaunchSteamBigPicture();
             break;
         case ACT_FILE_MANAGER:
+            EmitHaptic(HapticCue::Confirm);
             HideImmediate();
             if (m_cb.onOpenFileManager) m_cb.onOpenFileManager();
             break;
@@ -559,19 +623,22 @@ void OverlayWindow::ExecuteMainAction(int idx) {
                 m_mode       = Mode::ConfirmKill;
                 m_confirmSel = 0;
                 m_confirmSpring.Snap(0.0f);
+                EmitHaptic(HapticCue::Warning);
             } else {
                 m_mode       = Mode::KillUnavailable;
                 m_confirmSel = 0;
+                EmitHaptic(HapticCue::Tick);
             }
             m_modeSpring.Snap(0.75f);
             m_modeSpring.target = 1.0f;
             StartAnimTimer();
             break;
         case ACT_POWER:
+            EmitHaptic(HapticCue::Confirm);
             m_hoverIdx = -1;
             m_downIdx  = -1;
             m_mode     = Mode::PowerMenu;
-            m_powerSel = 0; // Default to Cancel for safety
+            m_powerSel = 0;
             m_powerSpring.Snap(0.0f);
             for (int i = 0; i < PWR_COUNT; ++i) m_powerFocus[i].Snap(i == 0 ? 1.0f : 0.0f);
             m_modeSpring.Snap(0.75f);
@@ -579,6 +646,7 @@ void OverlayWindow::ExecuteMainAction(int idx) {
             StartAnimTimer();
             break;
         case ACT_CLOSE_OVERLAY:
+            EmitHaptic(HapticCue::Tick);
             Hide();
             break;
         default:
@@ -590,6 +658,7 @@ void OverlayWindow::ExecuteConfirmKillAction(int idx) {
     if (idx == 1 && m_target.killable && m_target.pid != 0) {
         const DWORD pid = m_target.pid;
         const std::wstring name = !m_target.exeName.empty() ? m_target.exeName : m_target.windowTitle;
+        EmitHaptic(HapticCue::Warning);
         HideImmediate();
         if (m_cb.onKillGame) m_cb.onKillGame(pid, name);
     } else {
@@ -603,16 +672,19 @@ void OverlayWindow::ExecutePowerAction(int idx) {
             HandleBack();
             break;
         case PWR_SLEEP:
+            EmitHaptic(HapticCue::Confirm);
             HideImmediate();
             if (m_cb.onSleep) m_cb.onSleep();
             break;
         case PWR_HIBERNATE:
+            EmitHaptic(HapticCue::Confirm);
             HideImmediate();
             if (m_cb.onHibernate) m_cb.onHibernate();
             break;
         case PWR_SHUTDOWN:
+            EmitHaptic(HapticCue::Warning);
             m_mode       = Mode::ConfirmShutdown;
-            m_confirmSel = 0; // Default to Cancel for safety
+            m_confirmSel = 0;
             m_confirmSpring.Snap(0.0f);
             m_hoverIdx   = -1;
             m_downIdx    = -1;
@@ -627,6 +699,7 @@ void OverlayWindow::ExecutePowerAction(int idx) {
 
 void OverlayWindow::ExecuteConfirmShutdownAction(int idx) {
     if (idx == 1) {
+        EmitHaptic(HapticCue::Warning);
         HideImmediate();
         if (m_cb.onShutdown) m_cb.onShutdown();
     } else {
@@ -674,6 +747,7 @@ void OverlayWindow::OnAnimTick() {
     moving |= m_powerSpring.Step(dt, 0.23f, 0.78f);
     moving |= m_modeSpring.Step(dt, 0.27f, 0.82f);
     moving |= m_pressSpring.Step(dt, 0.19f, 0.72f);
+    moving |= m_volSpring.Step(dt, 0.20f, 0.84f);
 
     for (int i = 0; i < ACT_COUNT; ++i) moving |= m_tileFocus[i].Step(dt, 0.21f, 0.86f);
     for (int i = 0; i < PWR_COUNT; ++i) moving |= m_powerFocus[i].Step(dt, 0.21f, 0.86f);
@@ -702,16 +776,41 @@ LRESULT CALLBACK OverlayWindow::WndProcStatic(HWND hwnd, UINT msg, WPARAM wParam
 
 LRESULT OverlayWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case WM_ACTIVATE:
+            // Smooth macOS Spotlight-style auto-dismiss when clicking outside after brief grace period
+            if (LOWORD(wParam) == WA_INACTIVE && IsVisible() && !m_volDragging) {
+                if (GetTickCount64() - m_showTickMs >= 320) {
+                    Hide();
+                }
+            }
+            return 0;
+
         case WM_KEYDOWN:
             switch (wParam) {
-                case VK_LEFT:   HandleNav(OVNAV_LEFT);  return 0;
-                case VK_RIGHT:  HandleNav(OVNAV_RIGHT); return 0;
+                case VK_LEFT:        HandleNav(OVNAV_LEFT);  return 0;
+                case VK_RIGHT:       HandleNav(OVNAV_RIGHT); return 0;
                 case VK_RETURN:
-                case VK_SPACE:  HandleNav(OVNAV_A);     return 0;
+                case VK_SPACE:       HandleNav(OVNAV_A);     return 0;
                 case VK_ESCAPE:
-                case VK_BACK:   HandleBack();           return 0;
+                case VK_BACK:        HandleBack();           return 0;
+                case VK_OEM_MINUS:
+                case VK_SUBTRACT:
+                case VK_VOLUME_DOWN: AdjustVolume(-0.05f);   return 0;
+                case VK_OEM_PLUS:
+                case VK_ADD:
+                case VK_VOLUME_UP:   AdjustVolume(+0.05f);   return 0;
+                case VK_VOLUME_MUTE:
+                case 'M':            ToggleMute();           return 0;
             }
             break;
+
+        case WM_MOUSEWHEEL: {
+            if (IsVisible() && m_volState.available) {
+                short delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                AdjustVolume(delta > 0 ? +0.05f : -0.05f);
+            }
+            return 0;
+        }
 
         case WM_MOUSEMOVE: {
             if (!IsVisible()) return 0;
@@ -723,7 +822,22 @@ LRESULT OverlayWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
                 TrackMouseEvent(&tme);
                 m_tracking = true;
             }
-            int idx = HitTestButton(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            const int mx = static_cast<short>(LOWORD(lParam));
+            const int my = static_cast<short>(HIWORD(lParam));
+
+            if (m_volDragging) {
+                SetVolumeFromMouseX(mx);
+                return 0;
+            }
+
+            POINT pt{mx, my};
+            bool vh = m_volState.available && (PtInRect(&m_volMuteRect, pt) || PtInRect(&m_volTrackRect, pt));
+            if (vh != m_volHover) {
+                m_volHover = vh;
+                RenderLayered();
+            }
+
+            int idx = HitTestButton(mx, my);
             if (idx != m_hoverIdx) {
                 m_hoverIdx = idx;
                 if (idx >= 0) {
@@ -749,15 +863,31 @@ LRESULT OverlayWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_MOUSELEAVE:
             m_tracking = false;
-            if (m_hoverIdx != -1) {
+            if (m_hoverIdx != -1 || m_volHover) {
                 m_hoverIdx = -1;
+                m_volHover = false;
                 if (IsVisible()) RenderLayered();
             }
             return 0;
 
         case WM_LBUTTONDOWN: {
             if (!IsVisible()) return 0;
-            int idx = HitTestButton(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            const int mx = static_cast<short>(LOWORD(lParam));
+            const int my = static_cast<short>(HIWORD(lParam));
+            POINT pt{mx, my};
+
+            if (m_volState.available && PtInRect(&m_volMuteRect, pt)) {
+                ToggleMute();
+                return 0;
+            }
+            if (m_volState.available && PtInRect(&m_volTrackRect, pt)) {
+                m_volDragging = true;
+                SetCapture(m_hwnd);
+                SetVolumeFromMouseX(mx);
+                return 0;
+            }
+
+            int idx = HitTestButton(mx, my);
             m_downIdx = idx;
             if (idx >= 0) {
                 if (m_mode == Mode::MainMenu) {
@@ -780,6 +910,11 @@ LRESULT OverlayWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_LBUTTONUP: {
+            if (m_volDragging) {
+                m_volDragging = false;
+                if (GetCapture() == m_hwnd) ReleaseCapture();
+                return 0;
+            }
             int down = m_downIdx;
             m_downIdx = -1;
             m_pressSpring.target = 1.0f;
@@ -806,7 +941,9 @@ LRESULT OverlayWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
                 POINT pt{};
                 GetCursorPos(&pt);
                 ScreenToClient(m_hwnd, &pt);
-                SetCursor(LoadCursorW(nullptr, HitTestButton(pt.x, pt.y) >= 0 ? IDC_HAND : IDC_ARROW));
+                bool hand = HitTestButton(pt.x, pt.y) >= 0 ||
+                            (m_volState.available && (PtInRect(&m_volMuteRect, pt) || PtInRect(&m_volTrackRect, pt)));
+                SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
                 return TRUE;
             }
             break;
@@ -839,6 +976,7 @@ void OverlayWindow::RenderLayered() {
 
     const float openP = m_openSpring.value;
     const float alpha = std::max(0.0f, std::min(1.0f, openP * 1.18f));
+    const auto& sh    = GfxUtil::Shared();
 
     {
         Gdiplus::Graphics g(m_memDC);
@@ -853,7 +991,6 @@ void OverlayWindow::RenderLayered() {
         const float ph = S(OV_PANEL_H);
         const float pr = S(24);
 
-        // Silky iOS spring entrance/dismiss scale & slide-down transform
         const float panelScale = 0.91f + 0.09f * openP;
         const float slideY     = (1.0f - openP) * -S(22.0f);
         const float pivotX     = px + pw * 0.5f;
@@ -863,22 +1000,21 @@ void OverlayWindow::RenderLayered() {
         g.ScaleTransform(panelScale, panelScale);
         g.TranslateTransform(-pivotX, -pivotY);
 
-        // Multi-layer macOS/visionOS ambient + contact drop shadow
-        for (int i = 5; i >= 1; --i) {
-            float spread = S(static_cast<float>(i) * 3.2f);
-            float yOff   = S(static_cast<float>(i) * 1.6f);
-            BYTE  sa     = static_cast<BYTE>(11 + (6 - i) * 7);
-            Gdiplus::SolidBrush sh(Gdiplus::Color(sa, 0, 0, 0));
-            OvFillRoundRect(g, sh, px - spread * 0.5f, py - spread * 0.2f + yOff,
-                            pw + spread, ph + spread * 0.8f, pr + spread * 0.35f);
+        // Crisp 3-pass soft ambient + contact drop shadow (faster & cleaner than 5-pass)
+        for (int i = 3; i >= 1; --i) {
+            float spread = S(static_cast<float>(i) * 4.6f);
+            float yOff   = S(static_cast<float>(i) * 2.1f);
+            BYTE  sa     = static_cast<BYTE>(16 + (4 - i) * 11);
+            Gdiplus::SolidBrush shB(Gdiplus::Color(sa, 0, 0, 0));
+            OvFillRoundRect(g, shB, px - spread * 0.5f, py - spread * 0.15f + yOff,
+                            pw + spread, ph + spread * 0.75f, pr + spread * 0.35f);
         }
 
-        // Apple-grade vertical dark surface luminance gradient
+        // Vertical dark surface luminance gradient + specular top glass rim
         Gdiplus::LinearGradientBrush bgGrad(
             Gdiplus::PointF(px, py), Gdiplus::PointF(px, py + ph), OV_BG_TOP, OV_BG_BOT);
         OvFillRoundRect(g, bgGrad, px, py, pw, ph, pr);
 
-        // Subtle outer border + top-edge specular glass rim highlight
         const bool isDangerMode = (m_mode == Mode::ConfirmKill || m_mode == Mode::ConfirmShutdown);
         Gdiplus::Pen borderPen(isDangerMode ? OV_RED : OV_BORDER, S(1.1f));
         OvDrawRoundRect(g, borderPen, px, py, pw, ph, pr);
@@ -890,29 +1026,12 @@ void OverlayWindow::RenderLayered() {
             OvDrawRoundRect(g, rimPen, px + S(1.0f), py + S(1.0f), pw - S(2.0f), ph - S(2.0f), pr - S(1.0f));
         }
 
-        // Crisp large typography
-        Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
-        Gdiplus::Font fTitle(&ff, S(17.5f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fClock(&ff, S(24.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fDate (&ff, S(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font fTile (&ff, S(14.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fBtn  (&ff, S(15.5f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-
-        Gdiplus::StringFormat sfLeft;
-        sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
-        sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sfLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        sfLeft.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-
-        Gdiplus::StringFormat sfRight;
-        sfRight.SetAlignment(Gdiplus::StringAlignmentFar);
-        sfRight.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sfRight.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-
-        Gdiplus::StringFormat sfCenter;
-        sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
-        sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sfCenter.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+        Gdiplus::Font fTitle(&sh.uiFamily, S(17.5f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
+        Gdiplus::Font fClock(&sh.uiFamily, S(24.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
+        Gdiplus::Font fDate (&sh.uiFamily, S(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font fVol  (&sh.uiFamily, S(12.5f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
+        Gdiplus::Font fTile (&sh.uiFamily, S(14.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
+        Gdiplus::Font fBtn  (&sh.uiFamily, S(15.5f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
 
         Gdiplus::SolidBrush priBrush(OV_TEXT_PRI);
         Gdiplus::SolidBrush secBrush(OV_TEXT_SEC);
@@ -921,24 +1040,24 @@ void OverlayWindow::RenderLayered() {
         const float padX = S(22);
 
         // ====================================================================
-        // Clean Top Strip: Icon + Title ONLY (left) | Large Clock (right)
+        // Clean Top Strip: Title (left) | Apple Volume Pill (center-right) | Clock (right)
         // ====================================================================
         const float hdrH = S(62);
         if (m_mode == Mode::ConfirmKill) {
             std::wstring target = !m_target.exeName.empty() ? m_target.exeName : m_target.windowTitle;
             std::wstring heading = L"结束进程：" + target;
             g.DrawString(heading.c_str(), -1, &fTitle,
-                         Gdiplus::RectF(px + padX, py, pw - S(240), hdrH), &sfLeft, &redBrush);
+                         Gdiplus::RectF(px + padX, py, pw - S(460), hdrH), &sh.sfLeft, &redBrush);
         } else if (m_mode == Mode::ConfirmShutdown) {
             g.DrawString(L"确认关闭电脑", -1, &fTitle,
-                         Gdiplus::RectF(px + padX, py, pw - S(240), hdrH), &sfLeft, &redBrush);
+                         Gdiplus::RectF(px + padX, py, pw - S(460), hdrH), &sh.sfLeft, &redBrush);
         } else if (m_mode == Mode::PowerMenu) {
             DrawPowerIcon(g, px + padX + S(12), py + hdrH * 0.5f, S(24), OV_GREEN);
             g.DrawString(L"电源", -1, &fTitle,
-                         Gdiplus::RectF(px + padX + S(36), py, S(240), hdrH), &sfLeft, &priBrush);
+                         Gdiplus::RectF(px + padX + S(36), py, S(220), hdrH), &sh.sfLeft, &priBrush);
         } else if (m_mode == Mode::KillUnavailable) {
             g.DrawString(L"当前无可结束的游戏进程", -1, &fTitle,
-                         Gdiplus::RectF(px + padX, py, pw - S(240), hdrH), &sfLeft, &priBrush);
+                         Gdiplus::RectF(px + padX, py, pw - S(460), hdrH), &sh.sfLeft, &priBrush);
         } else {
             const float iconS = S(28);
             EnsureCachedIcon(std::max(16, static_cast<int>(iconS + 0.5f)));
@@ -948,9 +1067,56 @@ void OverlayWindow::RenderLayered() {
                             px + padX, py + (hdrH - iconS) * 0.5f, iconS, iconS);
             }
             g.DrawString(L"Xbox 浮层", -1, &fTitle,
-                         Gdiplus::RectF(px + padX + S(38), py, S(260), hdrH), &sfLeft, &priBrush);
+                         Gdiplus::RectF(px + padX + S(38), py, S(220), hdrH), &sh.sfLeft, &priBrush);
         }
 
+        // Apple Control Center minimalist live system volume pill
+        if (m_volState.available) {
+            const float vpW = S(194);
+            const float vpH = S(32);
+            const float vpX = px + pw - padX - S(226) - vpW;
+            const float vpY = py + (hdrH - vpH) * 0.5f;
+
+            Gdiplus::SolidBrush vbg(OV_VOL_PILL_BG);
+            OvFillRoundRect(g, vbg, vpX, vpY, vpW, vpH, vpH * 0.5f);
+            Gdiplus::Pen vbd((m_volHover || m_volDragging) ? OV_GREEN : OV_BORDER, S(1.0f));
+            OvDrawRoundRect(g, vbd, vpX, vpY, vpW, vpH, vpH * 0.5f);
+
+            // Speaker mute hit target
+            m_volMuteRect = { static_cast<LONG>(vpX), static_cast<LONG>(vpY),
+                              static_cast<LONG>(vpX + S(36)), static_cast<LONG>(vpY + vpH) };
+            DrawSpeakerIcon(g, vpX + S(19), vpY + vpH * 0.5f, S(17), m_volState.level, m_volState.muted,
+                            m_volState.muted ? OV_RED : OV_GREEN);
+
+            // Sleek spring-animated volume slider bar
+            const float trX = vpX + S(38);
+            const float trW = S(106);
+            const float trH = S(6);
+            const float trY = vpY + (vpH - trH) * 0.5f;
+            m_volTrackRect = { static_cast<LONG>(trX - S(4)), static_cast<LONG>(vpY),
+                               static_cast<LONG>(trX + trW + S(4)), static_cast<LONG>(vpY + vpH) };
+
+            Gdiplus::SolidBrush trBg(OV_VOL_TRACK);
+            OvFillRoundRect(g, trBg, trX, trY, trW, trH, trH * 0.5f);
+
+            const float fillFrac = std::max(0.0f, std::min(1.0f, m_volSpring.value));
+            if (fillFrac > 0.01f) {
+                Gdiplus::SolidBrush trFg(m_volState.muted ? OV_TEXT_SEC : OV_GREEN);
+                OvFillRoundRect(g, trFg, trX, trY, std::max(trH, trW * fillFrac), trH, trH * 0.5f);
+            }
+
+            wchar_t pct[12]{};
+            int pctVal = m_volState.muted ? 0 : static_cast<int>(std::round(m_volState.level * 100.0f));
+            swprintf(pct, std::size(pct), L"%d%%", pctVal);
+            g.DrawString(pct, -1, &fVol,
+                         Gdiplus::RectF(trX + trW + S(4), vpY, S(38), vpH),
+                         &sh.sfRight, m_volState.muted ? &secBrush : &priBrush);
+        } else {
+            m_volMuteRect  = {0, 0, 0, 0};
+            m_volTrackRect = {0, 0, 0, 0};
+        }
+
+        // Large legible clock + date
         SYSTEMTIME st{};
         GetLocalTime(&st);
         wchar_t timeStr[16]{};
@@ -959,9 +1125,9 @@ void OverlayWindow::RenderLayered() {
         swprintf(dateStr, std::size(dateStr), L"%u月%u日 %ls", st.wMonth, st.wDay, WeekdayNameZh(st.wDayOfWeek));
 
         g.DrawString(dateStr, -1, &fDate,
-                     Gdiplus::RectF(px + pw - padX - S(212), py + S(2), S(118), hdrH), &sfRight, &secBrush);
+                     Gdiplus::RectF(px + pw - padX - S(212), py + S(2), S(118), hdrH), &sh.sfRight, &secBrush);
         g.DrawString(timeStr, -1, &fClock,
-                     Gdiplus::RectF(px + pw - padX - S(86), py, S(86), hdrH), &sfRight, &priBrush);
+                     Gdiplus::RectF(px + pw - padX - S(86), py, S(86), hdrH), &sh.sfRight, &priBrush);
 
         Gdiplus::Pen divPen(OV_DIVIDER, S(1.0f));
         g.DrawLine(&divPen, px + padX, py + hdrH, px + pw - padX, py + hdrH);
@@ -1014,7 +1180,7 @@ void OverlayWindow::RenderLayered() {
                 const float bx = innerX + i * (btnW + gap);
                 const bool sel = (i == m_confirmSel);
                 g.DrawString(i == 1 ? confirmLbl : L"取消", -1, &fBtn,
-                             Gdiplus::RectF(bx, bodyY, btnW, bodyH), &sfCenter,
+                             Gdiplus::RectF(bx, bodyY, btnW, bodyH), &sh.sfCenter,
                              (sel || i == 1) ? &priBrush : &secBrush);
             }
         } else if (m_mode == Mode::PowerMenu) {
@@ -1034,7 +1200,6 @@ void OverlayWindow::RenderLayered() {
                 OvDrawRoundRect(g, bp, tx, bodyY, tileW, bodyH, tileR);
             }
 
-            // Liquid gliding highlight capsule (morphs from Xbox green to red when hovering Shutdown)
             {
                 const float rawX  = innerX + m_powerSpring.value * (tileW + gap);
                 const float redT  = std::max(0.0f, std::min(1.0f, m_powerSpring.value - 2.0f));
@@ -1085,7 +1250,7 @@ void OverlayWindow::RenderLayered() {
                 Gdiplus::SolidBrush lblBrush(OvLerpColor(OV_TEXT_SEC, OV_TEXT_PRI, focus));
                 g.DrawString(pLabels[i], -1, &fBtn,
                              Gdiplus::RectF(tx + S(6), bodyY + S(53), tileW - S(12), S(24)),
-                             &sfCenter, &lblBrush);
+                             &sh.sfCenter, &lblBrush);
                 g.Restore(ts);
             }
         } else if (m_mode == Mode::KillUnavailable) {
@@ -1100,7 +1265,7 @@ void OverlayWindow::RenderLayered() {
             OvFillRoundRect(g, bb, bx, by, btnW, bh, S(15));
             Gdiplus::Pen bp(OV_GREEN, S(1.8f));
             OvDrawRoundRect(g, bp, bx, by, btnW, bh, S(15));
-            g.DrawString(L"返回", -1, &fBtn, Gdiplus::RectF(bx, by, btnW, bh), &sfCenter, &priBrush);
+            g.DrawString(L"返回", -1, &fBtn, Gdiplus::RectF(bx, by, btnW, bh), &sh.sfCenter, &priBrush);
         } else {
             const float gap   = S(10);
             const float tileW = (innerW - gap * static_cast<float>(ACT_COUNT - 1)) / static_cast<float>(ACT_COUNT);
@@ -1116,7 +1281,6 @@ void OverlayWindow::RenderLayered() {
                 L"关闭浮窗"
             };
 
-            // 1) Base tiles with subtle top specular bevel
             for (int i = 0; i < ACT_COUNT; ++i) {
                 const float tx = innerX + i * (tileW + gap);
                 m_tileRects[i] = { static_cast<LONG>(tx), static_cast<LONG>(bodyY),
@@ -1127,7 +1291,6 @@ void OverlayWindow::RenderLayered() {
                 OvDrawRoundRect(g, bp, tx, bodyY, tileW, bodyH, tileR);
             }
 
-            // 2) Liquid gliding Xbox-green selection capsule
             {
                 const float rawX  = innerX + m_selSpring.value * (tileW + gap);
                 const float ps    = m_pressSpring.value;
@@ -1149,7 +1312,6 @@ void OverlayWindow::RenderLayered() {
                 OvDrawRoundRect(g, pillP, gx, gy, glowW, glowH, tileR);
             }
 
-            // 3) Crisp icons & labels with per-tile spring lift & color crossfade
             for (int i = 0; i < ACT_COUNT; ++i) {
                 const float tx    = innerX + i * (tileW + gap);
                 const float focus = std::max(0.0f, std::min(1.0f, m_tileFocus[i].value));
@@ -1180,7 +1342,7 @@ void OverlayWindow::RenderLayered() {
                 Gdiplus::SolidBrush lblBrush(OvLerpColor(OV_TEXT_SEC, OV_TEXT_PRI, focus));
                 g.DrawString(labels[i], -1, &fTile,
                              Gdiplus::RectF(tx + S(4), bodyY + S(53), tileW - S(8), S(24)),
-                             &sfCenter, &lblBrush);
+                             &sh.sfCenter, &lblBrush);
 
                 g.Restore(ts);
             }

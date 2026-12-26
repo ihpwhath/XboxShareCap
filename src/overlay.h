@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "spring.h"
+#include "audio_control.h"
 
 #include <functional>
 #include <string>
@@ -22,12 +23,14 @@ struct OverlayCallbacks {
     std::function<void()>                           onSleep;
     std::function<void()>                           onHibernate;
     std::function<void()>                           onShutdown;
+    std::function<void(HapticCue)>                  onHaptic;
     std::function<void()>                           onClosed;
 };
 
 // Apple-grade dark floating HUD triggered by the Xbox Guide button.
 // Features 120Hz iOS damped spring physics, specular glass rim lighting, liquid gliding
-// selection pills, real foreground focus takeover, and safe Power (Sleep/Hibernate/Shutdown) controls.
+// selection pills, live WASAPI volume pill (LB/RB/X/mouse-scrub/wheel), real foreground
+// focus takeover, click-outside auto-dismiss, and safe Power (Sleep/Hibernate/Shutdown) controls.
 class OverlayWindow {
 public:
     OverlayWindow() = default;
@@ -93,34 +96,46 @@ private:
     void FinishHide();
     void RenderLayered();
     int  HitTestButton(int x, int y) const;
+    void AdjustVolume(float delta01);
+    void SetVolumeFromMouseX(int mouseX);
+    void ToggleMute();
+    void EmitHaptic(HapticCue cue);
     void ExecuteMainAction(int idx);
     void ExecuteConfirmKillAction(int idx);
     void ExecutePowerAction(int idx);
     void ExecuteConfirmShutdownAction(int idx);
 
-    HWND                 m_hwnd       = nullptr;
-    HINSTANCE            m_hInst      = nullptr;
-    UINT                 m_dpi        = 96;
-    float                m_scale      = 1.0f;
-    bool                 m_visible    = false;
-    bool                 m_closing    = false;
-    bool                 m_animActive = false;
-    Mode                 m_mode       = Mode::MainMenu;
-    int                  m_selected   = 0;
-    int                  m_confirmSel = 0; // 0 = Cancel (safe default), 1 = Confirm
-    int                  m_powerSel   = 0; // 0 = Cancel (safe default), 1 = Sleep, 2 = Hibernate, 3 = Shutdown
-    int                  m_hoverIdx   = -1;
-    int                  m_downIdx    = -1;
-    bool                 m_tracking   = false;
+    HWND                 m_hwnd        = nullptr;
+    HINSTANCE            m_hInst       = nullptr;
+    UINT                 m_dpi         = 96;
+    float                m_scale       = 1.0f;
+    bool                 m_visible     = false;
+    bool                 m_closing     = false;
+    bool                 m_animActive  = false;
+    ULONGLONG            m_showTickMs  = 0;
+    Mode                 m_mode        = Mode::MainMenu;
+    int                  m_selected    = 0;
+    int                  m_confirmSel  = 0;
+    int                  m_powerSel    = 0;
+    int                  m_hoverIdx    = -1;
+    int                  m_downIdx     = -1;
+    bool                 m_tracking    = false;
+    bool                 m_volHover    = false;
+    bool                 m_volDragging = false;
+
+    // Live WASAPI system volume state
+    SystemVolumeControl::State m_volState{};
+    RECT                 m_volMuteRect{};
+    RECT                 m_volTrackRect{};
 
     // Persistent reusable 32-bit ARGB backbuffer & icon cache (zero per-frame allocation)
-    HDC                  m_memDC      = nullptr;
-    HBITMAP              m_hBmp       = nullptr;
-    HGDIOBJ              m_oldBmp     = nullptr;
-    int                  m_bufW       = 0;
-    int                  m_bufH       = 0;
-    void*                m_iconBmp    = nullptr; // Gdiplus::Bitmap*
-    int                  m_iconPx     = 0;
+    HDC                  m_memDC       = nullptr;
+    HBITMAP              m_hBmp        = nullptr;
+    HGDIOBJ              m_oldBmp      = nullptr;
+    int                  m_bufW        = 0;
+    int                  m_bufH        = 0;
+    void*                m_iconBmp     = nullptr; // Gdiplus::Bitmap*
+    int                  m_iconPx      = 0;
 
     // iOS-style damped spring animation states
     AnimClock            m_clock{};
@@ -130,6 +145,7 @@ private:
     Spring               m_powerSpring{};
     Spring               m_modeSpring{};
     Spring               m_pressSpring{};
+    Spring               m_volSpring{};
     Spring               m_tileFocus[ACT_COUNT]{};
     Spring               m_powerFocus[PWR_COUNT]{};
 

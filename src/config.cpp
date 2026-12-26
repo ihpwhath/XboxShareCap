@@ -32,6 +32,12 @@ std::wstring GetAppDataDir() {
     return dir;
 }
 
+std::wstring ReadIniString(const wchar_t* section, const wchar_t* key, const std::wstring& iniPath) {
+    wchar_t buf[MAX_PATH * 4]{};
+    DWORD n = GetPrivateProfileStringW(section, key, L"", buf, static_cast<DWORD>(std::size(buf)), iniPath.c_str());
+    return std::wstring(buf, n);
+}
+
 } // namespace
 
 namespace Config {
@@ -87,12 +93,16 @@ AppConfig Load() {
     std::wstring ini = GetConfigFilePath();
 
     cfg.enableLongPressRec = GetPrivateProfileIntW(L"General", L"EnableLongPressRec", 1, ini.c_str()) != 0;
-    cfg.showNotifications  = GetPrivateProfileIntW(L"General", L"ShowNotifications", 1, ini.c_str()) != 0;
+    cfg.showNotifications  = GetPrivateProfileIntW(L"General", L"ShowNotifications",  1, ini.c_str()) != 0;
+    cfg.enableHaptics      = GetPrivateProfileIntW(L"General", L"EnableHaptics",      1, ini.c_str()) != 0;
     cfg.longPressMs        = std::clamp<int>(
         static_cast<int>(GetPrivateProfileIntW(L"General", L"LongPressMs", 600, ini.c_str())), 300, 2000);
     cfg.fallbackMode       = std::clamp<int>(
         static_cast<int>(GetPrivateProfileIntW(L"General", L"FallbackMode", FALLBACK_NONE, ini.c_str())),
         FALLBACK_NONE, FALLBACK_GUIDE);
+
+    cfg.leftPaneDir        = ReadIniString(L"PadCommander", L"LeftPaneDir",  ini);
+    cfg.rightPaneDir       = ReadIniString(L"PadCommander", L"RightPaneDir", ini);
 
     // Registry is the source of truth for AutoStart (default OFF)
     cfg.autoStart = IsAutoStartEnabled();
@@ -104,11 +114,15 @@ bool Save(const AppConfig& cfg) {
 
     WritePrivateProfileStringW(L"General", L"EnableLongPressRec", cfg.enableLongPressRec ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"General", L"ShowNotifications",  cfg.showNotifications  ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"General", L"EnableHaptics",      cfg.enableHaptics      ? L"1" : L"0", ini.c_str());
 
     std::wstring lpStr = std::to_wstring(cfg.longPressMs);
     std::wstring fbStr = std::to_wstring(cfg.fallbackMode);
     WritePrivateProfileStringW(L"General", L"LongPressMs",  lpStr.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"General", L"FallbackMode", fbStr.c_str(), ini.c_str());
+
+    WritePrivateProfileStringW(L"PadCommander", L"LeftPaneDir",  cfg.leftPaneDir.c_str(),  ini.c_str());
+    WritePrivateProfileStringW(L"PadCommander", L"RightPaneDir", cfg.rightPaneDir.c_str(), ini.c_str());
 
     SetAutoStartEnabled(cfg.autoStart);
     return true;

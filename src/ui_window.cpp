@@ -1,4 +1,5 @@
 #include "ui_window.h"
+#include "gfx_cache.h"
 
 #include <dwmapi.h>
 #include <gdiplus.h>
@@ -8,8 +9,8 @@
 namespace {
 
 constexpr float LOGICAL_W           = 424.0f;
-constexpr float LOGICAL_H_COLLAPSED = 454.0f;
-constexpr float LOGICAL_H_EXPANDED  = 526.0f;
+constexpr float LOGICAL_H_COLLAPSED = 508.0f;
+constexpr float LOGICAL_H_EXPANDED  = 580.0f;
 constexpr wchar_t SETTINGS_WND_CLASS[] = L"XboxShareCap_MinimalSettingsWnd";
 
 constexpr DWORD DWMWA_IMMERSIVE_DARK_MODE_VAL = 20;
@@ -93,22 +94,6 @@ Gdiplus::Color LerpColor(const Gdiplus::Color& a, const Gdiplus::Color& b, float
                           mix(a.GetB(), b.GetB()));
 }
 
-UINT QueryWindowDpi(HWND hwnd) {
-    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
-    HMODULE hUser = GetModuleHandleW(L"user32.dll");
-    if (hUser) {
-        auto fn = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(hUser, "GetDpiForWindow"));
-        if (fn) {
-            UINT d = fn(hwnd);
-            if (d >= 72) return d;
-        }
-    }
-    HDC hdc = GetDC(hwnd);
-    UINT d = hdc ? static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSX)) : 96;
-    if (hdc) ReleaseDC(hwnd, hdc);
-    return d >= 72 ? d : 96;
-}
-
 void DrawControllerGlyph(Gdiplus::Graphics& g, float cx, float cy, float size, const Gdiplus::Color& stroke) {
     Gdiplus::Pen pen(stroke, std::max(1.5f, size * 0.072f));
     pen.SetLineJoin(Gdiplus::LineJoinRound);
@@ -150,7 +135,6 @@ void DrawControllerGlyph(Gdiplus::Graphics& g, float cx, float cy, float size, c
     g.FillEllipse(&dot, rx + sp - dr, ry - dr,      dr * 2, dr * 2);
 }
 
-// iOS UISwitch with velocity-driven tactile knob stretch & soft shadow
 void DrawIosToggleSwitch(Gdiplus::Graphics& g, float x, float y, float w, float h,
                          float t, float velocity, bool pressed) {
     const float tc = std::max(0.0f, std::min(1.0f, t));
@@ -167,7 +151,6 @@ void DrawIosToggleSwitch(Gdiplus::Graphics& g, float x, float y, float w, float 
     const float kx      = x + pad + travel * tc;
     const float ky      = y + pad;
 
-    // Subtle knob contact shadow
     Gdiplus::SolidBrush sh(Gdiplus::Color(55, 0, 0, 0));
     FillRoundRect(g, sh, kx, ky + 1.2f, knobW, knobH, knobH * 0.5f);
 
@@ -175,7 +158,6 @@ void DrawIosToggleSwitch(Gdiplus::Graphics& g, float x, float y, float w, float 
     FillRoundRect(g, knob, kx, ky, knobW, knobH, knobH * 0.5f);
 }
 
-// Smoothly rotating chevron (0 = down, 1 = up)
 void DrawRotatingChevron(Gdiplus::Graphics& g, float cx, float cy, float s, float openT, const Gdiplus::Color& col) {
     Gdiplus::GraphicsState st = g.Save();
     g.TranslateTransform(cx, cy);
@@ -237,8 +219,9 @@ bool SettingsWindow::Create(HINSTANCE hInst, HWND /*ownerOrParent*/, HICON appIc
     int posX = wa.left + ((wa.right - wa.left) - winW) / 2;
     int posY = wa.top  + ((wa.bottom - wa.top) - winH) / 2;
 
+    // WS_EX_LAYERED with LWA_ALPHA enables silky window open fade-in while keeping native DWM rounded corners & shadow
     m_hwnd = CreateWindowExW(
-        WS_EX_APPWINDOW,
+        WS_EX_APPWINDOW | WS_EX_LAYERED,
         SETTINGS_WND_CLASS,
         APP_TITLE,
         WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
@@ -247,8 +230,10 @@ bool SettingsWindow::Create(HINSTANCE hInst, HWND /*ownerOrParent*/, HICON appIc
 
     if (!m_hwnd) return false;
 
+    SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA);
+    m_winAlphaSpring.Snap(1.0f);
     m_lastWinH = winH;
-    UpdateDpi(QueryWindowDpi(m_hwnd));
+    UpdateDpi(GfxUtil::GetWindowDpiCached(m_hwnd));
     ApplyDwmStyle();
     return true;
 }
@@ -353,10 +338,17 @@ void SettingsWindow::UpdateDpi(UINT newDpi) {
 
 void SettingsWindow::ShowAndActivate() {
     if (!m_hwnd) return;
+    const bool alreadyVis = IsVisible();
+    if (!alreadyVis) {
+        m_winAlphaSpring.Snap(0.12f);
+        m_winAlphaSpring.target = 1.0f;
+        SetLayeredWindowAttributes(m_hwnd, 0, 30, LWA_ALPHA);
+    }
     ShowWindow(m_hwnd, SW_SHOW);
     if (IsIconic(m_hwnd)) ShowWindow(m_hwnd, SW_RESTORE);
     ForceForegroundWindow(m_hwnd);
     InvalidateRect(m_hwnd, nullptr, FALSE);
+    if (!alreadyVis) StartAnimTimer();
 }
 
 void SettingsWindow::HideToTray() {
@@ -378,16 +370,17 @@ void SettingsWindow::StartAnimTimer() {
 }
 
 void SettingsWindow::SyncSpringTargets(bool instant) {
-    const float t0  = m_cfg.enableLongPressRec ? 1.0f : 0.0f;
-    const float t1  = m_cfg.autoStart          ? 1.0f : 0.0f;
-    const float t2  = m_cfg.showNotifications  ? 1.0f : 0.0f;
+    const float t[4] = {
+        m_cfg.enableLongPressRec ? 1.0f : 0.0f,
+        m_cfg.autoStart          ? 1.0f : 0.0f,
+        m_cfg.showNotifications  ? 1.0f : 0.0f,
+        m_cfg.enableHaptics      ? 1.0f : 0.0f,
+    };
     const float adv = m_advancedOpen ? 1.0f : 0.0f;
     const float seg = static_cast<float>(std::max(0, std::min(2, m_cfg.fallbackMode)));
 
     if (instant) {
-        m_toggleSpring[0].Snap(t0);
-        m_toggleSpring[1].Snap(t1);
-        m_toggleSpring[2].Snap(t2);
+        for (int i = 0; i < 4; ++i) m_toggleSpring[i].Snap(t[i]);
         m_advSpring.Snap(adv);
         m_segSpring.Snap(seg);
         m_btnPress[0].Snap(1.0f);
@@ -395,11 +388,9 @@ void SettingsWindow::SyncSpringTargets(bool instant) {
         return;
     }
 
-    m_toggleSpring[0].target = t0;
-    m_toggleSpring[1].target = t1;
-    m_toggleSpring[2].target = t2;
-    m_advSpring.target       = adv;
-    m_segSpring.target       = seg;
+    for (int i = 0; i < 4; ++i) m_toggleSpring[i].target = t[i];
+    m_advSpring.target = adv;
+    m_segSpring.target = seg;
     StartAnimTimer();
 }
 
@@ -555,13 +546,19 @@ void SettingsWindow::OnAnimTick() {
     const float dt = m_clock.Tick();
     bool moving = false;
 
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         moving |= m_toggleSpring[i].Step(dt, 0.25f, 0.74f);
     }
     moving |= m_advSpring.Step(dt, 0.30f, 0.84f);
     moving |= m_segSpring.Step(dt, 0.24f, 0.78f);
     moving |= m_btnPress[0].Step(dt, 0.18f, 0.72f);
     moving |= m_btnPress[1].Step(dt, 0.18f, 0.72f);
+
+    if (!m_winAlphaSpring.IsSettled()) {
+        moving |= m_winAlphaSpring.Step(dt, 0.22f, 0.92f);
+        BYTE a = static_cast<BYTE>(std::max(0.0f, std::min(1.0f, m_winAlphaSpring.value)) * 255.0f);
+        SetLayeredWindowAttributes(m_hwnd, 0, a, LWA_ALPHA);
+    }
 
     if (IsVisible()) {
         ResizeToFit();
@@ -592,6 +589,10 @@ void SettingsWindow::OnClick(HitId id) {
             break;
         case HitId::RowToggleNotify:
             m_cfg.showNotifications = !m_cfg.showNotifications;
+            dirty = true;
+            break;
+        case HitId::RowToggleHaptics:
+            m_cfg.enableHaptics = !m_cfg.enableHaptics;
             dirty = true;
             break;
         case HitId::RowToggleAdvanced:
@@ -640,6 +641,8 @@ void SettingsWindow::OnPaint() {
         return;
     }
 
+    const auto& sh = GfxUtil::Shared();
+
     {
         Gdiplus::Graphics g(m_memDC);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -653,34 +656,16 @@ void SettingsWindow::OnPaint() {
             m_hits.push_back({ id, r });
         };
 
-        // Apple-grade subtle vertical dark background luminance gradient
         Gdiplus::LinearGradientBrush winBg(
             Gdiplus::PointF(0, 0), Gdiplus::PointF(0, static_cast<float>(H)), COL_BG_TOP, COL_BG_BOT);
         g.FillRectangle(&winBg, 0, 0, W, H);
 
-        Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
-        Gdiplus::Font fHeader (&ff, S(16.5f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fStatus (&ff, S(16.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fRow    (&ff, S(15.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font fSub    (&ff, S(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font fBtn    (&ff, S(14.5f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fBtnSub (&ff, S(14.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-
-        Gdiplus::StringFormat sfLeft;
-        sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
-        sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sfLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        sfLeft.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-
-        Gdiplus::StringFormat sfRight;
-        sfRight.SetAlignment(Gdiplus::StringAlignmentFar);
-        sfRight.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sfRight.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-
-        Gdiplus::StringFormat sfCenter;
-        sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
-        sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sfCenter.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+        Gdiplus::Font fHeader (&sh.uiFamily, S(16.5f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
+        Gdiplus::Font fStatus (&sh.uiFamily, S(16.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
+        Gdiplus::Font fRow    (&sh.uiFamily, S(15.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font fSub    (&sh.uiFamily, S(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font fBtn    (&sh.uiFamily, S(14.5f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
+        Gdiplus::Font fBtnSub (&sh.uiFamily, S(14.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
         const float padX  = S(24);
         const float cardW = static_cast<float>(W) - padX * 2.0f;
@@ -690,9 +675,7 @@ void SettingsWindow::OnPaint() {
         Gdiplus::SolidBrush greenBrush(COL_GREEN);
         Gdiplus::Pen divPen(COL_DIVIDER, S(1.0f));
 
-        // ====================================================================
-        // 1. Minimal Header (Cached Icon + Title + Window Controls)
-        // ====================================================================
+        // 1. Minimal Header
         {
             const float iconS = S(26);
             EnsureCachedIcon(std::max(16, static_cast<int>(iconS + 0.5f)));
@@ -701,7 +684,7 @@ void SettingsWindow::OnPaint() {
                 g.DrawImage(static_cast<Gdiplus::Bitmap*>(m_iconBmp), padX, S(17), iconS, iconS);
             }
             g.DrawString(APP_NAME, -1, &fHeader,
-                         Gdiplus::RectF(padX + S(36), S(14), S(180), S(32)), &sfLeft, &priBrush);
+                         Gdiplus::RectF(padX + S(36), S(14), S(180), S(32)), &sh.sfLeft, &priBrush);
 
             const float btnS   = S(30);
             const float closeX = static_cast<float>(W) - padX - btnS;
@@ -731,9 +714,7 @@ void SettingsWindow::OnPaint() {
             drawHdrBtn(HitId::BtnClose,    closeX, true);
         }
 
-        // ====================================================================
         // 2. Clean Controller Status Card (y = 66, h = 68)
-        // ====================================================================
         {
             const float cy = S(66);
             const float ch = S(68);
@@ -753,34 +734,33 @@ void SettingsWindow::OnPaint() {
 
             std::wstring statusTitle = m_status.connected ? L"手柄已连接" : L"未连接手柄";
             g.DrawString(statusTitle.c_str(), -1, &fStatus,
-                         Gdiplus::RectF(boxX + boxS + S(14), cy, S(160), ch), &sfLeft,
+                         Gdiplus::RectF(boxX + boxS + S(14), cy, S(160), ch), &sh.sfLeft,
                          m_status.connected ? &priBrush : &secBrush);
 
             if (m_status.connected && !m_status.deviceHint.empty()) {
                 g.DrawString(m_status.deviceHint.c_str(), -1, &fSub,
-                             Gdiplus::RectF(padX + cardW - S(146), cy, S(130), ch), &sfRight, &greenBrush);
+                             Gdiplus::RectF(padX + cardW - S(146), cy, S(130), ch), &sh.sfRight, &greenBrush);
             }
         }
 
-        // ====================================================================
-        // 3. Core Settings Card with iOS Spring Switches (y = 148, h = 162)
-        // ====================================================================
+        // 3. Core Settings Card with 4 iOS Spring Switches (y = 148, 4 x 54 = 216)
         {
             const float cy   = S(148);
             const float rowH = S(54);
-            const float ch   = rowH * 3.0f;
+            const float ch   = rowH * 4.0f;
             const float cr   = S(16);
 
             DrawAppleCard(g, padX, cy, cardW, ch, cr, COL_BORDER, S(1.0f));
 
             struct RowDef { HitId id; const wchar_t* label; int animIdx; };
-            const RowDef rows[3] = {
+            const RowDef rows[4] = {
                 { HitId::RowToggleRec,       L"长按分享键录屏", 0 },
                 { HitId::RowToggleAutoStart, L"开机自动启动",   1 },
                 { HitId::RowToggleNotify,    L"操作提示",       2 },
+                { HitId::RowToggleHaptics,   L"手柄触觉反馈",   3 },
             };
 
-            for (int i = 0; i < 3; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 const float ry = cy + rowH * i;
                 if (i > 0) g.DrawLine(&divPen, padX + S(16), ry, padX + cardW - S(16), ry);
 
@@ -791,7 +771,7 @@ void SettingsWindow::OnPaint() {
                 }
 
                 g.DrawString(rows[i].label, -1, &fRow,
-                             Gdiplus::RectF(padX + S(16), ry, cardW - S(86), rowH), &sfLeft, &priBrush);
+                             Gdiplus::RectF(padX + S(16), ry, cardW - S(86), rowH), &sh.sfLeft, &priBrush);
 
                 const float swW = S(46);
                 const float swH = S(26);
@@ -802,15 +782,13 @@ void SettingsWindow::OnPaint() {
             }
         }
 
-        // ====================================================================
-        // 4. Silky Spring Collapsible "高级" Card + Sliding Segmented Pill
-        // ====================================================================
-        const float advP      = std::max(0.0f, std::min(1.06f, m_advSpring.value));
+        // 4. Silky Spring Collapsible "高级" Card (y = 378)
+        const float advP       = std::max(0.0f, std::min(1.06f, m_advSpring.value));
         const float advClamped = std::max(0.0f, std::min(1.0f, advP));
-        const float advY      = S(324);
-        const float advHdrH   = S(48);
-        const float advBodyH  = S(72) * advP;
-        const float advTotalH = advHdrH + advBodyH;
+        const float advY       = S(378);
+        const float advHdrH    = S(48);
+        const float advBodyH   = S(72) * advP;
+        const float advTotalH  = advHdrH + advBodyH;
         {
             const float cr = S(16);
             DrawAppleCard(g, padX, advY, cardW, advTotalH, cr, COL_BORDER, S(1.0f));
@@ -822,7 +800,7 @@ void SettingsWindow::OnPaint() {
             }
 
             g.DrawString(L"高级", -1, &fRow,
-                         Gdiplus::RectF(padX + S(16), advY, S(120), advHdrH), &sfLeft, &secBrush);
+                         Gdiplus::RectF(padX + S(16), advY, S(120), advHdrH), &sh.sfLeft, &secBrush);
             DrawRotatingChevron(g, padX + cardW - S(22), advY + advHdrH * 0.5f, S(11),
                                 advClamped, (m_hoverId == HitId::RowToggleAdvanced) ? COL_TEXT_PRI : COL_TEXT_SEC);
 
@@ -839,7 +817,7 @@ void SettingsWindow::OnPaint() {
 
                 Gdiplus::SolidBrush lblB(Gdiplus::Color(aa, 246, 247, 250));
                 g.DrawString(L"替代键", -1, &fRow,
-                             Gdiplus::RectF(padX + S(16), ry, S(86), bh), &sfLeft, &lblB);
+                             Gdiplus::RectF(padX + S(16), ry, S(86), bh), &sh.sfLeft, &lblB);
 
                 const float tw = S(214);
                 const float th = S(34);
@@ -851,7 +829,6 @@ void SettingsWindow::OnPaint() {
                 const float p  = S(3);
                 const float sw = (tw - p * 2.0f) / 3.0f;
 
-                // iOS sliding Xbox-green segmented control pill
                 const float pillX = tx + p + m_segSpring.value * sw;
                 Gdiplus::SolidBrush pillB(Gdiplus::Color(aa, 16, 124, 16));
                 FillRoundRect(g, pillB, pillX, ty + p, sw, th - p * 2.0f, S(8));
@@ -864,7 +841,7 @@ void SettingsWindow::OnPaint() {
                     }
                     Gdiplus::SolidBrush fg(active ? Gdiplus::Color(aa, 246, 247, 250)
                                                   : Gdiplus::Color(aa, 154, 160, 170));
-                    g.DrawString(lbl, -1, &fSub, Gdiplus::RectF(sx, ty + p, sw, th - p * 2.0f), &sfCenter, &fg);
+                    g.DrawString(lbl, -1, &fSub, Gdiplus::RectF(sx, ty + p, sw, th - p * 2.0f), &sh.sfCenter, &fg);
                 };
                 drawSeg(HitId::SegFbNone,     tx + p,          L"关闭",   m_cfg.fallbackMode == FALLBACK_NONE);
                 drawSeg(HitId::SegFbViewMenu, tx + p + sw,     L"双键",   m_cfg.fallbackMode == FALLBACK_VIEW_MENU);
@@ -874,9 +851,7 @@ void SettingsWindow::OnPaint() {
             }
         }
 
-        // ====================================================================
-        // 5. Tactile Bottom Action Bar (退出程序 | 隐藏到托盘)
-        // ====================================================================
+        // 5. Tactile Bottom Action Bar
         {
             const float by    = advY + advTotalH + S(16);
             const float bh    = S(42);
@@ -884,7 +859,6 @@ void SettingsWindow::OnPaint() {
             const float exitW = S(122);
             const float hideW = cardW - exitW - gap;
 
-            // Left: Exit Program with tactile press scale
             addHit(HitId::BtnExit, padX, by, exitW, bh);
             {
                 Gdiplus::GraphicsState bs = g.Save();
@@ -896,11 +870,10 @@ void SettingsWindow::OnPaint() {
                 Gdiplus::SolidBrush eb((m_hoverId == HitId::BtnExit) ? COL_RED_BG : COL_BTN_TONAL);
                 FillRoundRect(g, eb, padX, by, exitW, bh, S(12));
                 Gdiplus::SolidBrush eFg((m_hoverId == HitId::BtnExit) ? COL_RED : COL_TEXT_SEC);
-                g.DrawString(L"退出程序", -1, &fBtnSub, Gdiplus::RectF(padX, by, exitW, bh), &sfCenter, &eFg);
+                g.DrawString(L"退出程序", -1, &fBtnSub, Gdiplus::RectF(padX, by, exitW, bh), &sh.sfCenter, &eFg);
                 g.Restore(bs);
             }
 
-            // Right: Primary Xbox Green "Hide to Tray" with subtle specular highlight
             const float hx = padX + exitW + gap;
             addHit(HitId::BtnHideTray, hx, by, hideW, bh);
             {
@@ -917,7 +890,7 @@ void SettingsWindow::OnPaint() {
                     Gdiplus::PointF(hx, by), Gdiplus::PointF(hx, by + bh), topC, botC);
                 FillRoundRect(g, hb, hx, by, hideW, bh, S(12));
                 Gdiplus::SolidBrush hFg(Gdiplus::Color(255, 255, 255, 255));
-                g.DrawString(L"隐藏到托盘", -1, &fBtn, Gdiplus::RectF(hx, by, hideW, bh), &sfCenter, &hFg);
+                g.DrawString(L"隐藏到托盘", -1, &fBtn, Gdiplus::RectF(hx, by, hideW, bh), &sh.sfCenter, &hFg);
                 g.Restore(bs);
             }
         }

@@ -8,6 +8,7 @@
 #include "toast.h"
 #include "watchdog.h"
 #include "spring.h"
+#include "gfx_cache.h"
 
 #include <gdiplus.h>
 #include <shellapi.h>
@@ -61,6 +62,12 @@ bool      g_escWasDown        = false;
 LONG WINAPI WorkerUnhandledExceptionFilter(EXCEPTION_POINTERS* /*ep*/) {
     TerminateProcess(GetCurrentProcess(), 0xE0000001u);
     return EXCEPTION_EXECUTE_HANDLER;
+}
+
+void PlayHapticIfEnabled(HapticCue cue) {
+    if (g_cfg.enableHaptics) {
+        g_input.PlayHaptic(cue);
+    }
 }
 
 std::wstring ExtractFileName(const std::wstring& path) {
@@ -198,8 +205,6 @@ ForegroundTargetInfo CaptureForegroundTarget() {
     return info;
 }
 
-// Sends Alt + vkKey (VK_F1 for NVIDIA screenshot, VK_F9 for NVIDIA recording) with
-// hardware scan codes and physical press dwell so NVIDIA App / ShadowPlay catches it in games.
 void SendNvidiaHotkey(WORD vkKey) {
     bool expected = false;
     if (!g_hotkeyBusy.compare_exchange_strong(expected, true)) {
@@ -248,7 +253,6 @@ void TriggerNvidiaRecord() {
     SendNvidiaHotkey(VK_F9);
 }
 
-// Dynamically invokes powrprof.dll!SetSuspendState (zero extra static DLL imports)
 bool InvokeSetSuspendState(bool hibernate) {
     using SetSuspendStateFn = BOOLEAN(WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
     HMODULE hPowr = LoadLibraryW(L"powrprof.dll");
@@ -262,6 +266,7 @@ bool InvokeSetSuspendState(bool hibernate) {
 
 void TriggerSystemSleep() {
     g_suppressFocusReturn = true;
+    g_input.StopHaptics();
     g_toast.Dismiss();
     if (!InvokeSetSuspendState(false) && g_cfg.showNotifications) {
         g_toast.Show(ToastKind::Error, L"睡眠失败");
@@ -270,6 +275,7 @@ void TriggerSystemSleep() {
 
 void TriggerSystemHibernate() {
     g_suppressFocusReturn = true;
+    g_input.StopHaptics();
     g_toast.Dismiss();
     if (!InvokeSetSuspendState(true) && g_cfg.showNotifications) {
         g_toast.Show(ToastKind::Error, L"未启用休眠功能");
@@ -278,6 +284,7 @@ void TriggerSystemHibernate() {
 
 void TriggerSystemShutdown() {
     g_suppressFocusReturn = true;
+    g_input.StopHaptics();
     g_toast.Dismiss();
 
     HANDLE hToken = nullptr;
@@ -302,15 +309,17 @@ void TriggerSystemShutdown() {
 std::wstring QueryRegistryString(HKEY root, const wchar_t* subkey, const wchar_t* valueName) {
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
-        return L"";
+        return {};
     }
     wchar_t buf[MAX_PATH * 4]{};
-    DWORD cb = sizeof(buf);
+    DWORD cb = static_cast<DWORD>((std::size(buf) - 1) * sizeof(wchar_t));
     DWORD type = 0;
     std::wstring out;
     if (RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<BYTE*>(buf), &cb) == ERROR_SUCCESS &&
-        (type == REG_SZ || type == REG_EXPAND_SZ)) {
-        out = buf;
+        (type == REG_SZ || type == REG_EXPAND_SZ) && cb >= sizeof(wchar_t)) {
+        size_t chars = std::min<size_t>(cb / sizeof(wchar_t), std::size(buf) - 1);
+        buf[chars] = L'\0';
+        out.assign(buf);
     }
     RegCloseKey(hKey);
     return out;
@@ -361,14 +370,12 @@ void UpdateTimersForCurrentState() {
         KillTimer(g_hHostWnd, TIMER_XINPUT_POLL);
     }
 
-    // Fast gamepad navigation polling ONLY while Overlay or PadCommander is actively open
     if (g_overlay.IsVisible() || g_commander.IsVisible()) {
         SetTimer(g_hHostWnd, TIMER_OVERLAY_POLL, 16, nullptr);
     } else {
         KillTimer(g_hHostWnd, TIMER_OVERLAY_POLL);
     }
 
-    // Gentle 1s controller-status refresh ONLY while Settings window is visible
     if (g_ui.IsVisible()) {
         SetTimer(g_hHostWnd, TIMER_UI_REFRESH, 1000, nullptr);
     } else {
@@ -412,7 +419,6 @@ void TerminateForegroundGame(DWORD pid, const std::wstring& displayName) {
 
 void OpenFileManager() {
     RememberPreviousForegroundIfExternal();
-    // Temporarily suppress focus restoration while handing over from Overlay -> PadCommander
     if (g_overlay.IsWindowShown()) {
         g_suppressFocusReturn = true;
         g_overlay.HideImmediate();
@@ -426,8 +432,10 @@ void OpenFileManager() {
 
 void ToggleOverlay() {
     if (g_commander.IsVisible()) {
+        PlayHapticIfEnabled(HapticCue::Tick);
         g_commander.Hide();
     } else if (g_overlay.IsVisible()) {
+        PlayHapticIfEnabled(HapticCue::Tick);
         g_overlay.Hide();
     } else {
         RememberPreviousForegroundIfExternal();
@@ -435,6 +443,7 @@ void ToggleOverlay() {
         g_input.ResetOverlayNavState();
         g_escWasDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
         g_overlay.SetForegroundTarget(CaptureForegroundTarget());
+        PlayHapticIfEnabled(HapticCue::Tick);
         g_overlay.Show();
     }
     UpdateTimersForCurrentState();
@@ -442,10 +451,27 @@ void ToggleOverlay() {
 
 void RequestCleanExit() {
     g_suppressFocusReturn = true;
+    g_input.StopHaptics();
     g_toast.Dismiss();
     g_commander.HideImmediate();
     g_overlay.HideImmediate();
     PostQuitMessage(0);
+}
+
+void FireShareCaptureAction(bool isRecord) {
+    PlayHapticIfEnabled(isRecord ? HapticCue::DoublePulse : HapticCue::Shutter);
+    // If our Overlay or PadCommander is currently on screen, dismiss & restore game focus FIRST
+    // so we never accidentally capture our own overlay!
+    const bool uiWasOpen = g_overlay.IsWindowShown() || g_commander.IsWindowShown();
+    if (uiWasOpen) {
+        g_suppressFocusReturn = false;
+        g_commander.HideImmediate();
+        g_overlay.HideImmediate();
+        SetTimer(g_hHostWnd, isRecord ? TIMER_OVERLAY_REC : TIMER_OVERLAY_SHOT, 110, nullptr);
+    } else {
+        if (isRecord) TriggerNvidiaRecord();
+        else          TriggerNvidiaScreenshot();
+    }
 }
 
 void HandleShareStateChange(bool pressed, int source) {
@@ -470,7 +496,7 @@ void HandleShareStateChange(bool pressed, int source) {
         g_lastReleaseMs = now;
 
         if (!g_longPressFired) {
-            TriggerNvidiaScreenshot();
+            FireShareCaptureAction(false);
         }
     }
 }
@@ -532,6 +558,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_POWERBROADCAST:
             if (wParam == PBT_APMSUSPEND) {
                 g_suppressFocusReturn = true;
+                g_input.StopHaptics();
                 g_toast.Dismiss();
                 g_commander.HideImmediate();
                 g_overlay.HideImmediate();
@@ -583,11 +610,15 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_TIMER:
             switch (wParam) {
+                case TIMER_HAPTIC_STEP:
+                    g_input.OnHapticTimer();
+                    return 0;
+
                 case TIMER_LONG_PRESS:
                     KillTimer(hwnd, TIMER_LONG_PRESS);
                     if (g_shareHeld && !g_longPressFired && g_cfg.enableLongPressRec) {
                         g_longPressFired = true;
-                        TriggerNvidiaRecord();
+                        FireShareCaptureAction(true);
                     }
                     return 0;
 
@@ -713,6 +744,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_ENDSESSION:
             if (wParam) {
                 g_suppressFocusReturn = true;
+                g_input.StopHaptics();
                 g_toast.Dismiss();
                 g_commander.HideImmediate();
                 g_overlay.HideImmediate();
@@ -750,6 +782,7 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     Gdiplus::GdiplusStartupInput gdipIn{};
     ULONG_PTR gdipToken = 0;
     Gdiplus::GdiplusStartup(&gdipToken, &gdipIn, nullptr);
+    GfxUtil::InitSharedResources();
 
     g_cfg = Config::Load();
 
@@ -768,6 +801,7 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
         0, 0, 0, 0, nullptr, nullptr, g_hInst, nullptr);
 
     if (!g_hHostWnd) {
+        GfxUtil::ShutdownSharedResources();
         Gdiplus::GdiplusShutdown(gdipToken);
         CoUninitialize();
         ReleaseMutex(hWorkerMutex);
@@ -788,7 +822,10 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     // Settings Window
     UiCallbacks uiCb{};
     uiCb.onConfigChanged = [](const AppConfig& newCfg) {
+        const bool turnedOnHaptics = (!g_cfg.enableHaptics && newCfg.enableHaptics);
         g_cfg = newCfg;
+        if (!g_cfg.enableHaptics) g_input.StopHaptics();
+        else if (turnedOnHaptics) g_input.PlayHaptic(HapticCue::Tick);
         Config::Save(g_cfg);
         RefreshUiAndTray();
     };
@@ -802,7 +839,6 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     // Xbox Guide Floating Overlay
     OverlayCallbacks ovCb{};
     ovCb.onScreenshot = []() {
-        // Overlay has already hidden and restored game focus; wait 110ms for clean frame & refocus
         SetTimer(g_hHostWnd, TIMER_OVERLAY_SHOT, 110, nullptr);
     };
     ovCb.onToggleRecording = []() {
@@ -814,6 +850,7 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     ovCb.onSleep                 = []() { TriggerSystemSleep(); };
     ovCb.onHibernate             = []() { TriggerSystemHibernate(); };
     ovCb.onShutdown              = []() { TriggerSystemShutdown(); };
+    ovCb.onHaptic                = [](HapticCue cue) { PlayHapticIfEnabled(cue); };
     ovCb.onClosed                = []() {
         MaybeRestorePreviousForeground();
         UpdateTimersForCurrentState();
@@ -823,7 +860,7 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     // Integrated PadCommander Dual-Pane Gamepad File Manager (MIT)
     PadCommanderCallbacks cmdCb{};
     cmdCb.onLaunched = [](const std::wstring& name, const std::wstring& /*path*/, bool /*isExe*/, bool ok) {
-        if (ok) g_suppressFocusReturn = true; // Keep newly launched game in the foreground!
+        if (ok) g_suppressFocusReturn = true;
         if (g_cfg.showNotifications) {
             g_toast.Show(ok ? ToastKind::Success : ToastKind::Error,
                          ok ? (L"已启动 " + name) : (L"打开失败：" + name));
@@ -834,10 +871,19 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
             g_toast.Show(isError ? ToastKind::Error : ToastKind::Success, title);
         }
     };
+    cmdCb.onPathsChanged = [](const std::wstring& leftDir, const std::wstring& rightDir) {
+        if (g_cfg.leftPaneDir != leftDir || g_cfg.rightPaneDir != rightDir) {
+            g_cfg.leftPaneDir  = leftDir;
+            g_cfg.rightPaneDir = rightDir;
+            Config::Save(g_cfg);
+        }
+    };
+    cmdCb.onHaptic = [](HapticCue cue) { PlayHapticIfEnabled(cue); };
     cmdCb.onClosed = []() {
         MaybeRestorePreviousForeground();
         UpdateTimersForCurrentState();
     };
+    g_commander.SetInitialPaths(g_cfg.leftPaneDir, g_cfg.rightPaneDir);
     g_commander.Create(g_hInst, std::move(cmdCb));
 
     g_toast.Create(g_hInst);
@@ -871,6 +917,8 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     DestroyWindow(g_hHostWnd);
     g_hHostWnd = nullptr;
 
+    // Destroy shared GDI+ FontFamily & StringFormats strictly BEFORE GdiplusShutdown
+    GfxUtil::ShutdownSharedResources();
     Gdiplus::GdiplusShutdown(gdipToken);
     CoUninitialize();
     ReleaseMutex(hWorkerMutex);

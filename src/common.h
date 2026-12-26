@@ -21,7 +21,7 @@
 // Application identity
 inline constexpr wchar_t APP_NAME[]         = L"XboxShareCap";
 inline constexpr wchar_t APP_TITLE[]        = L"XboxShareCap";
-inline constexpr wchar_t APP_VERSION[]      = L"3.0.0";
+inline constexpr wchar_t APP_VERSION[]      = L"4.0.0";
 inline constexpr wchar_t WATCHDOG_MUTEX[]   = L"Local\\XboxShareCap_Watchdog_SingleInstance_v1";
 inline constexpr wchar_t WORKER_MUTEX[]     = L"Local\\XboxShareCap_Worker_SingleInstance_v1";
 inline constexpr wchar_t SHOW_UI_MSG_NAME[] = L"XboxShareCap_ShowSettingsWindow_v1";
@@ -50,6 +50,7 @@ enum AppTimers : UINT_PTR {
     TIMER_TOAST_ANIM         = 1011,
     TIMER_COMMANDER_ANIM     = 1012,
     TIMER_OVERLAY_REC        = 1013,
+    TIMER_HAPTIC_STEP        = 1014,
 };
 
 enum OverlayNavKey : int {
@@ -66,6 +67,14 @@ enum OverlayNavKey : int {
     OVNAV_RB    = 10,
 };
 
+enum class HapticCue : int {
+    Tick        = 0, // Ultra-crisp 14ms navigation detent
+    Confirm     = 1, // Crisp 22ms action press
+    Shutter     = 2, // Camera shutter click for Alt+F1 screenshot
+    DoublePulse = 3, // Distinct double-tap for Alt+F9 recording toggle
+    Warning     = 4, // Low-frequency thump for destructive confirmation (Kill Game / Shutdown)
+};
+
 enum InputSource : int {
     SRC_GAMEINPUT = 0,
     SRC_RAWINPUT  = 1,
@@ -79,11 +88,14 @@ enum FallbackMode : int {
 };
 
 struct AppConfig {
-    bool enableLongPressRec = true;  // Long press Share -> NVIDIA Alt+F9
-    bool autoStart          = false; // HKCU Run (default OFF)
-    bool showNotifications  = true;  // Minimal dark floating toast
-    int  longPressMs        = 600;   // Threshold for long press
-    int  fallbackMode       = FALLBACK_NONE;
+    bool         enableLongPressRec = true;  // Long press Share -> NVIDIA Alt+F9
+    bool         autoStart          = false; // HKCU Run (default OFF)
+    bool         showNotifications  = true;  // Minimal dark floating toast
+    bool         enableHaptics      = true;  // Subtle Apple-Taptic-style controller micro-haptics
+    int          longPressMs        = 600;   // Threshold for long press
+    int          fallbackMode       = FALLBACK_NONE;
+    std::wstring leftPaneDir;                // Persisted PadCommander left pane path
+    std::wstring rightPaneDir;               // Persisted PadCommander right pane path
 };
 
 struct ControllerStatus {

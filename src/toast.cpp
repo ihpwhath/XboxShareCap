@@ -1,4 +1,5 @@
 #include "toast.h"
+#include "gfx_cache.h"
 
 #include <gdiplus.h>
 #include <algorithm>
@@ -47,24 +48,6 @@ void TsDrawRoundRect(Gdiplus::Graphics& g, const Gdiplus::Pen& pen,
     Gdiplus::GraphicsPath p;
     TsAddRoundRect(p, x, y, w, h, r);
     g.DrawPath(&pen, &p);
-}
-
-UINT QueryToastMonitorDpi(HMONITOR mon) {
-    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-    HMODULE hShcore = LoadLibraryW(L"shcore.dll");
-    if (hShcore) {
-        auto fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(hShcore, "GetDpiForMonitor"));
-        UINT dx = 96, dy = 96;
-        if (fn && SUCCEEDED(fn(mon, 0, &dx, &dy)) && dx >= 72) {
-            FreeLibrary(hShcore);
-            return dx;
-        }
-        FreeLibrary(hShcore);
-    }
-    HDC hdc = GetDC(nullptr);
-    UINT d = hdc ? static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSX)) : 96;
-    if (hdc) ReleaseDC(nullptr, hdc);
-    return d >= 72 ? d : 96;
 }
 
 } // namespace
@@ -151,7 +134,7 @@ void ToastWindow::Show(ToastKind kind, const std::wstring& title) {
     HWND fg = GetForegroundWindow();
     HMONITOR mon = fg ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
                       : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    m_dpi = QueryToastMonitorDpi(mon);
+    m_dpi = GfxUtil::GetMonitorDpiCached(mon);
 
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
@@ -182,13 +165,11 @@ void ToastWindow::OnAnimTick() {
     const float dt = m_clock.Tick();
 
     if (m_phase == Phase::Enter) {
-        // Silky iOS spring pop with subtle playful bounce
         bool moving = m_popSpring.Step(dt, 0.34f, 0.72f);
         UpdatePositionAndRender();
         if (!moving) {
             m_phase       = Phase::Hold;
             m_holdStartMs = GetTickCount64();
-            // Switch to lightweight hold timer so we use zero CPU while holding steady!
             SetTimer(m_hwnd, TIMER_TOAST_ANIM, static_cast<UINT>(HOLD_MS), nullptr);
         }
     } else if (m_phase == Phase::Hold) {
@@ -250,6 +231,7 @@ void ToastWindow::UpdatePositionAndRender() {
 
     const float p     = m_popSpring.value;
     const float alpha = std::max(0.0f, std::min(1.0f, p * 1.25f));
+    const auto& sh    = GfxUtil::Shared();
 
     const int margin = Si(20);
     const int posX   = m_workArea.right  - W - margin + Si(TS_PAD);
@@ -270,7 +252,6 @@ void ToastWindow::UpdatePositionAndRender() {
         const float ph = S(TS_PANEL_H);
         const float pr = S(18);
 
-        // iOS spring scale + rise transform
         const float sc     = 0.85f + 0.15f * p;
         const float slideY = (1.0f - p) * S(18.0f);
         const float cx     = px + pw * 0.5f;
@@ -279,12 +260,12 @@ void ToastWindow::UpdatePositionAndRender() {
         g.ScaleTransform(sc, sc);
         g.TranslateTransform(-cx, -cy);
 
-        for (int i = 4; i >= 1; --i) {
-            float spread = S(static_cast<float>(i) * 2.8f);
-            float yOff   = S(static_cast<float>(i) * 1.3f);
-            BYTE  sa     = static_cast<BYTE>(12 + (5 - i) * 7);
-            Gdiplus::SolidBrush sh(Gdiplus::Color(sa, 0, 0, 0));
-            TsFillRoundRect(g, sh, px - spread * 0.5f, py - spread * 0.2f + yOff,
+        for (int i = 3; i >= 1; --i) {
+            float spread = S(static_cast<float>(i) * 3.8f);
+            float yOff   = S(static_cast<float>(i) * 1.7f);
+            BYTE  sa     = static_cast<BYTE>(15 + (4 - i) * 11);
+            Gdiplus::SolidBrush shB(Gdiplus::Color(sa, 0, 0, 0));
+            TsFillRoundRect(g, shB, px - spread * 0.5f, py - spread * 0.15f + yOff,
                             pw + spread, ph + spread * 0.75f, pr + spread * 0.3f);
         }
 
@@ -302,7 +283,6 @@ void ToastWindow::UpdatePositionAndRender() {
             TsDrawRoundRect(g, rimPen, px + S(1.0f), py + S(1.0f), pw - S(2.0f), ph - S(2.0f), pr - S(1.0f));
         }
 
-        // Accent dot with subtle Apple halo ring
         const float dotCx = px + S(24);
         const float dotCy = py + ph * 0.5f;
         const float glowD = S(18);
@@ -312,17 +292,10 @@ void ToastWindow::UpdatePositionAndRender() {
         Gdiplus::SolidBrush dotB((m_kind == ToastKind::Error) ? TS_RED : TS_GREEN);
         g.FillEllipse(&dotB, dotCx - dotD * 0.5f, dotCy - dotD * 0.5f, dotD, dotD);
 
-        Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
-        Gdiplus::Font fTitle(&ff, S(15.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::StringFormat sfLeft;
-        sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
-        sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sfLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        sfLeft.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-
+        Gdiplus::Font fTitle(&sh.uiFamily, S(15.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
         Gdiplus::SolidBrush priBrush(TS_TEXT_PRI);
         g.DrawString(m_title.c_str(), -1, &fTitle,
-                     Gdiplus::RectF(px + S(42), py, pw - S(58), ph), &sfLeft, &priBrush);
+                     Gdiplus::RectF(px + S(42), py, pw - S(58), ph), &sh.sfLeft, &priBrush);
     }
 
     POINT ptDst{posX, posY};

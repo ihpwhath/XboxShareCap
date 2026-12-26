@@ -12,13 +12,15 @@
 struct PadCommanderCallbacks {
     std::function<void(const std::wstring& name, const std::wstring& path, bool isExe, bool ok)> onLaunched;
     std::function<void(const std::wstring& title, bool isError)>                                 onStatusToast;
+    std::function<void(const std::wstring& leftDir, const std::wstring& rightDir)>               onPathsChanged;
+    std::function<void(HapticCue)>                                                               onHaptic;
     std::function<void()>                                                                        onClosed;
 };
 
 // Native C++20 port of PadCommander (https://github.com/geekrhapsody/padcommander, MIT License)
 // Gamepad-first dual-pane file manager integrated directly into XboxShareCap.
-// Features 120Hz iOS spring open/close, inertial list scrolling, gliding row selection,
-// zero-allocation persistent DIB backbuffer, and reliable foreground focus takeover.
+// Features 120Hz iOS spring open/close, push/pop directory slides, inertial list scrolling,
+// gliding row selection, natural filename sorting, drive usage bars, saved pane paths, and micro-haptics.
 class PadCommanderWindow {
 public:
     PadCommanderWindow() = default;
@@ -26,6 +28,8 @@ public:
 
     bool Create(HINSTANCE hInst, PadCommanderCallbacks cb);
     void Destroy();
+
+    void SetInitialPaths(const std::wstring& leftDir, const std::wstring& rightDir);
 
     void Show();
     void Hide();          // Smooth iOS spring sheet dismiss
@@ -44,10 +48,11 @@ private:
     };
 
     struct Entry {
-        EntryKind    kind = EntryKind::File;
+        EntryKind    kind         = EntryKind::File;
         std::wstring name;
         std::wstring fullPath;
         std::wstring meta;
+        float        usedFraction = -1.0f; // >= 0 for drives to render sleek storage bar
     };
 
     struct Pane {
@@ -90,6 +95,8 @@ private:
     void OnAnimTick();
     void FinishHide();
     void SyncPaneSprings(bool snap);
+    void NotifyPathsChanged();
+    void EmitHaptic(HapticCue cue);
 
     void LoadPaneRoot(Pane& pane, const std::wstring& selectPath = L"");
     void LoadPaneDir(Pane& pane, const std::wstring& dirPath, const std::wstring& selectName = L"");
@@ -112,6 +119,8 @@ private:
     bool                  m_closing     = false;
     bool                  m_animActive  = false;
     bool                  m_initialized = false;
+    std::wstring          m_initLeftDir;
+    std::wstring          m_initRightDir;
 
     // Persistent reusable 32-bit ARGB backbuffer & icon cache
     HDC                   m_memDC       = nullptr;
@@ -128,11 +137,12 @@ private:
     Spring                m_scrollSpring[2]{};
     Spring                m_selSpring[2]{};
     Spring                m_paneFocus[2]{};
+    Spring                m_paneSlide[2]{}; // iOS UINavigationController horizontal push/pop slide
     Spring                m_menuSpring{};
     Spring                m_menuSelSpring{};
 
     Pane                  m_panes[2]{};
-    int                   m_activePane  = 0; // 0 = Left, 1 = Right
+    int                   m_activePane  = 0;
     bool                  m_menuOpen    = false;
     int                   m_menuSel     = 0;
 

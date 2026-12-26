@@ -433,19 +433,107 @@ void InputManager::InitXInput() {
     if (!m_hXInputDll) return;
 
     m_xinputGetState = reinterpret_cast<XInputGetStateFn>(GetProcAddress(m_hXInputDll, "XInputGetState"));
+    m_xinputSetState = reinterpret_cast<XInputSetStateFn>(GetProcAddress(m_hXInputDll, "XInputSetState"));
     // Undocumented ordinal 100 exposes the Xbox Guide button (0x0400)
     m_xinputGetEx    = reinterpret_cast<XInputGetStateFn>(GetProcAddress(m_hXInputDll, reinterpret_cast<LPCSTR>(100)));
 }
 
 void InputManager::ShutdownXInput() {
+    StopHaptics();
     if (m_hXInputDll) {
         FreeLibrary(m_hXInputDll);
         m_hXInputDll = nullptr;
     }
     m_xinputGetState     = nullptr;
     m_xinputGetEx        = nullptr;
+    m_xinputSetState     = nullptr;
     m_xinputFallbackDown = false;
     m_xinputGuideDown    = false;
+}
+
+void InputManager::SetAllMotors(WORD leftSpeed, WORD rightSpeed) {
+    if (!m_xinputSetState || !m_xinputGetState) return;
+    XInputVibration vib{leftSpeed, rightSpeed};
+    for (DWORD i = 0; i < 4; ++i) {
+        XInputStateEx st{};
+        if (m_xinputGetState(i, &st) == ERROR_SUCCESS) {
+            m_xinputSetState(i, &vib);
+        }
+    }
+    m_motorsRunning = (leftSpeed != 0 || rightSpeed != 0);
+}
+
+void InputManager::StopHaptics() {
+    if (m_hwnd) {
+        KillTimer(m_hwnd, TIMER_HAPTIC_STEP);
+    }
+    m_hapticStage = 0;
+    if (m_motorsRunning) {
+        SetAllMotors(0, 0);
+    }
+}
+
+void InputManager::PlayHaptic(HapticCue cue) {
+    if (!m_hwnd || !m_xinputSetState || !m_xinputGetState) return;
+    KillTimer(m_hwnd, TIMER_HAPTIC_STEP);
+    m_hapticStage  = 0;
+    m_hapticL2     = 0;
+    m_hapticR2     = 0;
+    m_hapticDur2Ms = 0;
+
+    WORD l1 = 0, r1 = 0;
+    UINT d1 = 16;
+
+    switch (cue) {
+        case HapticCue::Tick:
+            // Ultra-crisp Apple Taptic-like high-frequency click
+            l1 = 0; r1 = 10500; d1 = 14;
+            m_hapticStage = 1;
+            break;
+        case HapticCue::Confirm:
+            l1 = 7500; r1 = 18500; d1 = 22;
+            m_hapticStage = 1;
+            break;
+        case HapticCue::Shutter:
+            // Distinct crisp camera shutter click
+            l1 = 9000; r1 = 24000; d1 = 20;
+            m_hapticStage = 1;
+            break;
+        case HapticCue::DoublePulse:
+            // Crisp two-beat tactile pulse for recording start/stop
+            l1 = 11000; r1 = 22000; d1 = 20;
+            m_hapticL2 = 14000; m_hapticR2 = 26000; m_hapticDur2Ms = 24;
+            m_hapticStage = 2;
+            break;
+        case HapticCue::Warning:
+            // Low-frequency caution thump
+            l1 = 24000; r1 = 7000; d1 = 34;
+            m_hapticStage = 1;
+            break;
+    }
+
+    SetAllMotors(l1, r1);
+    SetTimer(m_hwnd, TIMER_HAPTIC_STEP, d1, nullptr);
+}
+
+void InputManager::OnHapticTimer() {
+    if (!m_hwnd) return;
+    KillTimer(m_hwnd, TIMER_HAPTIC_STEP);
+
+    if (m_hapticStage == 2) {
+        // End of first beat in DoublePulse -> brief 42ms silent gap
+        SetAllMotors(0, 0);
+        m_hapticStage = 3;
+        SetTimer(m_hwnd, TIMER_HAPTIC_STEP, 42, nullptr);
+    } else if (m_hapticStage == 3) {
+        // Start second beat
+        SetAllMotors(m_hapticL2, m_hapticR2);
+        m_hapticStage = 1;
+        SetTimer(m_hwnd, TIMER_HAPTIC_STEP, m_hapticDur2Ms > 0 ? m_hapticDur2Ms : 22, nullptr);
+    } else {
+        m_hapticStage = 0;
+        SetAllMotors(0, 0);
+    }
 }
 
 void InputManager::PollXInputFallback(int fallbackMode, bool pollGuideBackup) {
@@ -576,10 +664,10 @@ OverlayNavKey InputManager::PollOverlayNav() {
         m_navDirNextMs = 0;
     } else if (curDir != m_navHeldDir) {
         m_navHeldDir   = curDir;
-        m_navDirNextMs = now + 340; // Initial repeat delay
+        m_navDirNextMs = now + 320; // Crisp initial repeat delay
         if (result == OVNAV_NONE) result = curDir;
     } else if (now >= m_navDirNextMs) {
-        m_navDirNextMs = now + 95;  // Smooth repeat speed for long game/file lists
+        m_navDirNextMs = now + 85;  // Snappy repeat speed for long lists
         if (result == OVNAV_NONE) result = curDir;
     }
 
@@ -604,17 +692,19 @@ ControllerStatus InputManager::QueryStatus(bool watchdogActive) const {
         }
     }
 
-    // 2. Inspect Raw Input HID list to determine connection transport (Bluetooth vs USB/Adapter)
+    // 2. Inspect Raw Input HID list (reusing m_devListScratch — zero per-second heap churn)
     UINT numDevs = 0;
     if (GetRawInputDeviceList(nullptr, &numDevs, sizeof(RAWINPUTDEVICELIST)) == 0 && numDevs > 0) {
-        std::vector<RAWINPUTDEVICELIST> list(numDevs);
-        if (GetRawInputDeviceList(list.data(), &numDevs, sizeof(RAWINPUTDEVICELIST)) != static_cast<UINT>(-1)) {
+        if (m_devListScratch.size() < numDevs) {
+            m_devListScratch.resize(numDevs);
+        }
+        if (GetRawInputDeviceList(m_devListScratch.data(), &numDevs, sizeof(RAWINPUTDEVICELIST)) != static_cast<UINT>(-1)) {
             for (UINT i = 0; i < numDevs; ++i) {
-                if (list[i].dwType != RIM_TYPEHID) continue;
+                if (m_devListScratch[i].dwType != RIM_TYPEHID) continue;
                 RID_DEVICE_INFO info{};
                 info.cbSize = sizeof(info);
                 UINT cb = sizeof(info);
-                if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICEINFO, &info, &cb) == static_cast<UINT>(-1)) {
+                if (GetRawInputDeviceInfoW(m_devListScratch[i].hDevice, RIDI_DEVICEINFO, &info, &cb) == static_cast<UINT>(-1)) {
                     continue;
                 }
                 if (info.hid.dwVendorId == MS_VENDOR_ID &&
@@ -626,11 +716,10 @@ ControllerStatus InputManager::QueryStatus(bool watchdogActive) const {
                     } else if (IsKnownXboxUsbOrAdapterPid(info.hid.dwProductId)) {
                         st.viaUsbOrAdapter = true;
                     } else {
-                        // Inspect device path for BTHLE / BTHENUM vs USB / IG_
                         UINT nameLen = 0;
-                        if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICENAME, nullptr, &nameLen) == 0 && nameLen > 0) {
+                        if (GetRawInputDeviceInfoW(m_devListScratch[i].hDevice, RIDI_DEVICENAME, nullptr, &nameLen) == 0 && nameLen > 0) {
                             std::wstring name(nameLen, L'\0');
-                            if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICENAME, name.data(), &nameLen) != static_cast<UINT>(-1)) {
+                            if (GetRawInputDeviceInfoW(m_devListScratch[i].hDevice, RIDI_DEVICENAME, name.data(), &nameLen) != static_cast<UINT>(-1)) {
                                 if (name.find(L"BTHLE") != std::wstring::npos || name.find(L"BTHENUM") != std::wstring::npos) {
                                     st.viaBluetooth = true;
                                 } else {

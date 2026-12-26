@@ -24,9 +24,14 @@ public:
     // Optional XInput fallback polling (called only when fallbackMode != FALLBACK_NONE or Guide backup needed)
     void PollXInputFallback(int fallbackMode, bool pollGuideBackup);
 
-    // Poll controller D-Pad / Left Stick / A / B while Game Bar overlay is open
+    // Poll controller D-Pad / Left Stick / A / B / X / Y / LB / RB while Overlay or PadCommander is open
     OverlayNavKey PollOverlayNav();
     void ResetOverlayNavState();
+
+    // Apple-Taptic-inspired zero-thread Xbox controller micro-haptic pulses
+    void PlayHaptic(HapticCue cue);
+    void OnHapticTimer();
+    void StopHaptics();
 
     // Query live controller & backend status for Settings UI
     ControllerStatus QueryStatus(bool watchdogActive) const;
@@ -53,6 +58,7 @@ private:
     void ShutdownRawInput();
     void InitXInput();
     void ShutdownXInput();
+    void SetAllMotors(WORD leftSpeed, WORD rightSpeed);
 
     CachedHidDev* GetOrCacheHidDevice(HANDLE hDev);
 
@@ -79,8 +85,9 @@ private:
     bool m_rawGuideDown   = false;
     std::unordered_map<HANDLE, CachedHidDev> m_hidCache;
     std::vector<BYTE> m_rawBuf;
+    mutable std::vector<RAWINPUTDEVICELIST> m_devListScratch;
 
-    // XInput (dynamic, for connection detection, Guide backup, overlay navigation & optional Share fallback)
+    // XInput (dynamic, zero extra DLL dependencies)
     struct XInputGamepadEx {
         WORD  wButtons;
         BYTE  bLeftTrigger;
@@ -94,12 +101,26 @@ private:
         DWORD           dwPacketNumber;
         XInputGamepadEx Gamepad;
     };
+    struct XInputVibration {
+        WORD wLeftMotorSpeed;
+        WORD wRightMotorSpeed;
+    };
     using XInputGetStateFn = DWORD(WINAPI*)(DWORD, XInputStateEx*);
+    using XInputSetStateFn = DWORD(WINAPI*)(DWORD, XInputVibration*);
+
     HMODULE          m_hXInputDll         = nullptr;
     XInputGetStateFn m_xinputGetState     = nullptr;
     XInputGetStateFn m_xinputGetEx        = nullptr; // ordinal 100 (exposes Guide 0x0400)
+    XInputSetStateFn m_xinputSetState     = nullptr;
     bool             m_xinputFallbackDown = false;
     bool             m_xinputGuideDown    = false;
+
+    // Zero-thread timer-driven micro-haptic state machine (supports 1-pulse & 2-pulse patterns)
+    int              m_hapticStage        = 0; // 0 = idle, 1 = waiting to stop pulse 1, 2 = gap, 3 = pulse 2
+    WORD             m_hapticL2           = 0;
+    WORD             m_hapticR2           = 0;
+    UINT             m_hapticDur2Ms       = 0;
+    bool             m_motorsRunning      = false;
 
     // Edge-detection & directional repeat state for overlay / file browser navigation
     bool             m_navPrevA           = false;

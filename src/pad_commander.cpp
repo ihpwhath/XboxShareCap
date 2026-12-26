@@ -1,4 +1,5 @@
 #include "pad_commander.h"
+#include "gfx_cache.h"
 
 #include <shellapi.h>
 #include <shlobj.h>
@@ -73,28 +74,10 @@ void PcDrawRoundRect(Gdiplus::Graphics& g, const Gdiplus::Pen& pen,
     g.DrawPath(&pen, &p);
 }
 
-UINT QueryPcMonitorDpi(HMONITOR mon) {
-    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-    HMODULE hShcore = LoadLibraryW(L"shcore.dll");
-    if (hShcore) {
-        auto fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(hShcore, "GetDpiForMonitor"));
-        UINT dx = 96, dy = 96;
-        if (fn && SUCCEEDED(fn(mon, 0, &dx, &dy)) && dx >= 72) {
-            FreeLibrary(hShcore);
-            return dx;
-        }
-        FreeLibrary(hShcore);
-    }
-    HDC hdc = GetDC(nullptr);
-    UINT d = hdc ? static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSX)) : 96;
-    if (hdc) ReleaseDC(nullptr, hdc);
-    return d >= 72 ? d : 96;
-}
-
-std::wstring GetDesktopPath() {
+std::wstring GetKnownFolderStr(REFKNOWNFOLDERID id) {
     PWSTR p = nullptr;
     std::wstring out;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &p)) && p) {
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p)) && p) {
         out = p;
         CoTaskMemFree(p);
     }
@@ -368,6 +351,7 @@ void PadCommanderWindow::OnAnimTick() {
         moving |= m_scrollSpring[i].Step(dt, 0.25f, 0.88f);
         moving |= m_selSpring[i].Step(dt, 0.20f, 0.82f);
         moving |= m_paneFocus[i].Step(dt, 0.24f, 0.88f);
+        moving |= m_paneSlide[i].Step(dt, 0.23f, 0.86f);
     }
     moving |= m_menuSpring.Step(dt, 0.26f, 0.82f);
     moving |= m_menuSelSpring.Step(dt, 0.20f, 0.82f);
@@ -380,12 +364,27 @@ void PadCommanderWindow::OnAnimTick() {
     }
 }
 
+void PadCommanderWindow::SetInitialPaths(const std::wstring& leftDir, const std::wstring& rightDir) {
+    m_initLeftDir  = leftDir;
+    m_initRightDir = rightDir;
+}
+
+void PadCommanderWindow::NotifyPathsChanged() {
+    if (m_cb.onPathsChanged) {
+        m_cb.onPathsChanged(m_panes[0].path, m_panes[1].path);
+    }
+}
+
+void PadCommanderWindow::EmitHaptic(HapticCue cue) {
+    if (m_cb.onHaptic) m_cb.onHaptic(cue);
+}
+
 void PadCommanderWindow::PositionOnActiveMonitor() {
     if (!m_hwnd) return;
     HWND fg = GetForegroundWindow();
     HMONITOR mon = fg ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
                       : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    m_dpi = QueryPcMonitorDpi(mon);
+    m_dpi = GfxUtil::GetMonitorDpiCached(mon);
 
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
@@ -418,11 +417,23 @@ void PadCommanderWindow::Show() {
         m_openSpring.velocity = 1.6f;
     }
 
+    auto dirExists = [](const std::wstring& d) -> bool {
+        if (d.empty()) return false;
+        DWORD attr = GetFileAttributesW(d.c_str());
+        return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    };
+
     if (!m_initialized) {
-        LoadPaneRoot(m_panes[0]);
-        std::wstring desk = GetDesktopPath();
-        if (!desk.empty()) LoadPaneDir(m_panes[1], desk);
-        else LoadPaneRoot(m_panes[1]);
+        if (dirExists(m_initLeftDir)) LoadPaneDir(m_panes[0], m_initLeftDir);
+        else                          LoadPaneRoot(m_panes[0]);
+
+        if (dirExists(m_initRightDir)) {
+            LoadPaneDir(m_panes[1], m_initRightDir);
+        } else {
+            std::wstring desk = GetKnownFolderStr(FOLDERID_Desktop);
+            if (!desk.empty()) LoadPaneDir(m_panes[1], desk);
+            else               LoadPaneRoot(m_panes[1]);
+        }
         m_activePane  = 0;
         m_initialized = true;
     } else {
@@ -448,6 +459,8 @@ void PadCommanderWindow::Show() {
     m_openSpring.target = 1.0f;
     m_menuSpring.Snap(0.0f);
     m_menuSelSpring.Snap(0.0f);
+    m_paneSlide[0].Snap(0.0f);
+    m_paneSlide[1].Snap(0.0f);
     SyncPaneSprings(true);
 
     RenderLayered();
@@ -494,17 +507,20 @@ void PadCommanderWindow::LoadPaneRoot(Pane& pane, const std::wstring& selectPath
     pane.selected  = 0;
     pane.scrollTop = 0;
 
-    // Desktop shortcut at top
-    std::wstring desk = GetDesktopPath();
-    if (!desk.empty()) {
-        Entry e{};
-        e.kind     = EntryKind::Folder;
-        e.name     = L"桌面";
-        e.fullPath = desk;
-        pane.entries.push_back(std::move(e));
-    }
+    auto addKnown = [&](REFKNOWNFOLDERID id, const wchar_t* label) {
+        std::wstring p = GetKnownFolderStr(id);
+        if (!p.empty()) {
+            Entry e{};
+            e.kind     = EntryKind::Folder;
+            e.name     = label;
+            e.fullPath = p;
+            pane.entries.push_back(std::move(e));
+        }
+    };
+    addKnown(FOLDERID_Desktop,   L"桌面");
+    addKnown(FOLDERID_Downloads, L"下载");
+    addKnown(FOLDERID_Documents, L"文档");
 
-    // Logical drives (matching PadCommander windows.rs)
     DWORD mask = GetLogicalDrives();
     for (int i = 0; i < 26; ++i) {
         if (!(mask & (1u << i))) continue;
@@ -526,6 +542,9 @@ void PadCommanderWindow::LoadPaneRoot(Pane& pane, const std::wstring& selectPath
                    : (L"本地磁盘 (" + std::wstring(1, root[0]) + L":)");
         if (hasSpace && totalBytes.QuadPart > 0) {
             e.meta = FormatSizeShort(freeAvail.QuadPart);
+            double used = static_cast<double>(totalBytes.QuadPart - freeAvail.QuadPart)
+                        / static_cast<double>(totalBytes.QuadPart);
+            e.usedFraction = static_cast<float>(std::max(0.0, std::min(1.0, used)));
         }
         pane.entries.push_back(std::move(e));
     }
@@ -582,10 +601,10 @@ void PadCommanderWindow::LoadPaneDir(Pane& pane, const std::wstring& dirPath, co
     } while (FindNextFileW(hFind, &fd));
     FindClose(hFind);
 
-    // Folders -> Executables -> Files (alphabetical)
+    // Folders -> Executables -> Files (natural numeric Explorer/Finder sorting)
     std::sort(pane.entries.begin(), pane.entries.end(), [](const Entry& a, const Entry& b) {
         if (a.kind != b.kind) return static_cast<int>(a.kind) < static_cast<int>(b.kind);
-        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+        return GfxUtil::NaturalCompareW(a.name.c_str(), b.name.c_str()) < 0;
     });
 
     if (!selectName.empty()) {
@@ -622,7 +641,12 @@ void PadCommanderWindow::OpenSelected() {
         LoadPaneDir(pane, item.fullPath);
         m_scrollSpring[m_activePane].Snap(static_cast<float>(pane.scrollTop));
         m_selSpring[m_activePane].Snap(static_cast<float>(pane.selected));
-        RenderLayered();
+        // iOS UINavigationController push slide from right
+        m_paneSlide[m_activePane].Snap(26.0f);
+        m_paneSlide[m_activePane].target = 0.0f;
+        NotifyPathsChanged();
+        EmitHaptic(HapticCue::Confirm);
+        StartAnimTimer();
         return;
     }
 
@@ -636,7 +660,7 @@ void PadCommanderWindow::OpenSelected() {
         SW_SHOWNORMAL);
     const bool ok = (reinterpret_cast<INT_PTR>(res) > 32);
 
-    // Fire onLaunched BEFORE HideImmediate so main loop knows not to restore focus back to old window
+    EmitHaptic(ok ? HapticCue::Confirm : HapticCue::Warning);
     if (m_cb.onLaunched) m_cb.onLaunched(item.name, item.fullPath, isExe, ok);
     HideImmediate();
 }
@@ -644,6 +668,7 @@ void PadCommanderWindow::OpenSelected() {
 void PadCommanderWindow::GoParentOrClose() {
     Pane& pane = m_panes[m_activePane];
     if (pane.path.empty()) {
+        EmitHaptic(HapticCue::Tick);
         Hide();
         return;
     }
@@ -654,7 +679,12 @@ void PadCommanderWindow::GoParentOrClose() {
     else LoadPaneDir(pane, parent, leaf);
     m_scrollSpring[m_activePane].Snap(static_cast<float>(pane.scrollTop));
     m_selSpring[m_activePane].Snap(static_cast<float>(pane.selected));
-    RenderLayered();
+    // iOS UINavigationController pop slide from left
+    m_paneSlide[m_activePane].Snap(-26.0f);
+    m_paneSlide[m_activePane].target = 0.0f;
+    NotifyPathsChanged();
+    EmitHaptic(HapticCue::Tick);
+    StartAnimTimer();
 }
 
 void PadCommanderWindow::ToggleMarkSelected() {
@@ -671,6 +701,7 @@ void PadCommanderWindow::ToggleMarkSelected() {
         pane.selected++;
         EnsureVisible(pane);
     }
+    EmitHaptic(HapticCue::Tick);
     SyncPaneSprings(false);
     StartAnimTimer();
 }
@@ -697,10 +728,12 @@ void PadCommanderWindow::ExecuteMenuAction(int idx) {
         case PA_MOVE: {
             auto paths = GatherTargetPaths(src);
             if (paths.empty() || dst.path.empty()) {
+                EmitHaptic(HapticCue::Warning);
                 if (m_cb.onStatusToast) m_cb.onStatusToast(L"请先在另一侧打开目标文件夹", true);
                 break;
             }
             bool ok = RunShellFileOp(idx == PA_COPY ? FO_COPY : FO_MOVE, paths, dst.path, false);
+            EmitHaptic(ok ? HapticCue::Confirm : HapticCue::Warning);
             if (ok) {
                 if (!src.path.empty()) LoadPaneDir(src, src.path);
                 if (!dst.path.empty()) LoadPaneDir(dst, dst.path);
@@ -715,6 +748,7 @@ void PadCommanderWindow::ExecuteMenuAction(int idx) {
             auto paths = GatherTargetPaths(src);
             if (paths.empty()) break;
             bool ok = RunShellFileOp(FO_DELETE, paths, L"", true);
+            EmitHaptic(HapticCue::Warning);
             if (ok) {
                 if (!src.path.empty()) LoadPaneDir(src, src.path);
                 SyncPaneSprings(true);
@@ -737,6 +771,7 @@ void PadCommanderWindow::ExecuteMenuAction(int idx) {
             if (CreateDirectoryW(full.c_str(), nullptr)) {
                 LoadPaneDir(src, src.path, name);
                 SyncPaneSprings(true);
+                EmitHaptic(HapticCue::Confirm);
                 if (m_cb.onStatusToast) m_cb.onStatusToast(L"已创建：" + name, false);
             }
             break;
@@ -744,6 +779,10 @@ void PadCommanderWindow::ExecuteMenuAction(int idx) {
         case PA_DRIVES:
             LoadPaneRoot(src);
             SyncPaneSprings(true);
+            m_paneSlide[m_activePane].Snap(-22.0f);
+            m_paneSlide[m_activePane].target = 0.0f;
+            NotifyPathsChanged();
+            EmitHaptic(HapticCue::Tick);
             break;
         case PA_REFRESH:
             for (int i = 0; i < 2; ++i) {
@@ -751,8 +790,10 @@ void PadCommanderWindow::ExecuteMenuAction(int idx) {
                 else LoadPaneDir(m_panes[i], m_panes[i].path);
             }
             SyncPaneSprings(true);
+            EmitHaptic(HapticCue::Tick);
             break;
         case PA_CLOSE:
+            EmitHaptic(HapticCue::Tick);
             Hide();
             return;
         default:
@@ -769,11 +810,13 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
             case OVNAV_UP:
                 m_menuSel = (m_menuSel - 1 + PA_COUNT) % PA_COUNT;
                 m_menuSelSpring.target = static_cast<float>(m_menuSel);
+                EmitHaptic(HapticCue::Tick);
                 StartAnimTimer();
                 break;
             case OVNAV_DOWN:
                 m_menuSel = (m_menuSel + 1) % PA_COUNT;
                 m_menuSelSpring.target = static_cast<float>(m_menuSel);
+                EmitHaptic(HapticCue::Tick);
                 StartAnimTimer();
                 break;
             case OVNAV_A:
@@ -783,6 +826,7 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
             case OVNAV_Y:
                 m_menuOpen = false;
                 m_menuSpring.target = 0.0f;
+                EmitHaptic(HapticCue::Tick);
                 StartAnimTimer();
                 break;
             default:
@@ -797,6 +841,7 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
             if (!pane.entries.empty() && pane.selected > 0) {
                 pane.selected--;
                 EnsureVisible(pane);
+                EmitHaptic(HapticCue::Tick);
                 SyncPaneSprings(false);
                 StartAnimTimer();
             }
@@ -805,6 +850,7 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
             if (!pane.entries.empty() && pane.selected + 1 < static_cast<int>(pane.entries.size())) {
                 pane.selected++;
                 EnsureVisible(pane);
+                EmitHaptic(HapticCue::Tick);
                 SyncPaneSprings(false);
                 StartAnimTimer();
             }
@@ -812,6 +858,7 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
         case OVNAV_LEFT:
             if (m_activePane != 0) {
                 m_activePane = 0;
+                EmitHaptic(HapticCue::Tick);
                 SyncPaneSprings(false);
                 StartAnimTimer();
             }
@@ -819,6 +866,7 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
         case OVNAV_RIGHT:
             if (m_activePane != 1) {
                 m_activePane = 1;
+                EmitHaptic(HapticCue::Tick);
                 SyncPaneSprings(false);
                 StartAnimTimer();
             }
@@ -827,6 +875,7 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
             if (!pane.entries.empty()) {
                 pane.selected = std::max(0, pane.selected - PC_VISIBLE_ROWS);
                 EnsureVisible(pane);
+                EmitHaptic(HapticCue::Tick);
                 SyncPaneSprings(false);
                 StartAnimTimer();
             }
@@ -835,6 +884,7 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
             if (!pane.entries.empty()) {
                 pane.selected = std::min(static_cast<int>(pane.entries.size()) - 1, pane.selected + PC_VISIBLE_ROWS);
                 EnsureVisible(pane);
+                EmitHaptic(HapticCue::Tick);
                 SyncPaneSprings(false);
                 StartAnimTimer();
             }
@@ -853,6 +903,7 @@ void PadCommanderWindow::HandleNav(OverlayNavKey key) {
             m_menuSel  = 0;
             m_menuSelSpring.Snap(0.0f);
             m_menuSpring.target = 1.0f;
+            EmitHaptic(HapticCue::Confirm);
             StartAnimTimer();
             break;
         default:
@@ -1028,6 +1079,7 @@ void PadCommanderWindow::RenderLayered() {
 
     const float openP = m_openSpring.value;
     const float alpha = std::max(0.0f, std::min(1.0f, openP * 1.18f));
+    const auto& sh    = GfxUtil::Shared();
 
     {
         Gdiplus::Graphics g(m_memDC);
@@ -1042,7 +1094,6 @@ void PadCommanderWindow::RenderLayered() {
         const float ph = S(PC_PANEL_H);
         const float pr = S(24);
 
-        // iOS spring sheet entrance/dismiss transform
         const float sheetScale = 0.92f + 0.08f * openP;
         const float slideY     = (1.0f - openP) * S(22.0f);
         const float pivotX     = px + pw * 0.5f;
@@ -1051,17 +1102,16 @@ void PadCommanderWindow::RenderLayered() {
         g.ScaleTransform(sheetScale, sheetScale);
         g.TranslateTransform(-pivotX, -pivotY);
 
-        // Multi-layer ambient + contact drop shadow
-        for (int i = 5; i >= 1; --i) {
-            float spread = S(static_cast<float>(i) * 3.2f);
-            float yOff   = S(static_cast<float>(i) * 1.6f);
-            BYTE  sa     = static_cast<BYTE>(11 + (6 - i) * 7);
-            Gdiplus::SolidBrush sh(Gdiplus::Color(sa, 0, 0, 0));
-            PcFillRoundRect(g, sh, px - spread * 0.5f, py - spread * 0.2f + yOff,
-                            pw + spread, ph + spread * 0.8f, pr + spread * 0.35f);
+        // Crisp 3-pass ambient + contact drop shadow
+        for (int i = 3; i >= 1; --i) {
+            float spread = S(static_cast<float>(i) * 4.8f);
+            float yOff   = S(static_cast<float>(i) * 2.1f);
+            BYTE  sa     = static_cast<BYTE>(15 + (4 - i) * 11);
+            Gdiplus::SolidBrush shB(Gdiplus::Color(sa, 0, 0, 0));
+            PcFillRoundRect(g, shB, px - spread * 0.5f, py - spread * 0.15f + yOff,
+                            pw + spread, ph + spread * 0.75f, pr + spread * 0.35f);
         }
 
-        // Apple-grade vertical dark surface luminance gradient + specular top rim
         Gdiplus::LinearGradientBrush bgGrad(
             Gdiplus::PointF(px, py), Gdiplus::PointF(px, py + ph), PC_BG_TOP, PC_BG_BOT);
         PcFillRoundRect(g, bgGrad, px, py, pw, ph, pr);
@@ -1073,45 +1123,18 @@ void PadCommanderWindow::RenderLayered() {
         Gdiplus::Pen rimPen(&rimGrad, S(1.0f));
         PcDrawRoundRect(g, rimPen, px + S(1.0f), py + S(1.0f), pw - S(2.0f), ph - S(2.0f), pr - S(1.0f));
 
-        // Crisp large typography
-        Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
-        Gdiplus::Font fTitle   (&ff, S(19.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fPaneHdr (&ff, S(14.5f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fItem    (&ff, S(16.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font fItemBold(&ff, S(16.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-        Gdiplus::Font fMeta    (&ff, S(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font fMenu    (&ff, S(16.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
-
-        Gdiplus::StringFormat sfLeft;
-        sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
-        sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sfLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        sfLeft.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-
-        Gdiplus::StringFormat sfPath;
-        sfPath.SetAlignment(Gdiplus::StringAlignmentNear);
-        sfPath.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sfPath.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        sfPath.SetTrimming(Gdiplus::StringTrimmingEllipsisPath);
-
-        Gdiplus::StringFormat sfRight;
-        sfRight.SetAlignment(Gdiplus::StringAlignmentFar);
-        sfRight.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sfRight.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-
-        Gdiplus::StringFormat sfCenter;
-        sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
-        sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sfCenter.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+        Gdiplus::Font fTitle   (&sh.uiFamily, S(19.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
+        Gdiplus::Font fPaneHdr (&sh.uiFamily, S(14.5f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
+        Gdiplus::Font fItem    (&sh.uiFamily, S(16.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font fItemBold(&sh.uiFamily, S(16.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
+        Gdiplus::Font fMeta    (&sh.uiFamily, S(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font fMenu    (&sh.uiFamily, S(16.0f), Gdiplus::FontStyleBold,    Gdiplus::UnitPixel);
 
         Gdiplus::SolidBrush priBrush(PC_TEXT_PRI);
         Gdiplus::SolidBrush secBrush(PC_TEXT_SEC);
         Gdiplus::SolidBrush mutedBrush(PC_TEXT_MUTED);
         Gdiplus::SolidBrush greenBrush(PC_GREEN);
 
-        // ====================================================================
-        // Minimal Clean Header (Cached Icon + Title + Close Button)
-        // ====================================================================
         const float padX  = S(24);
         const float hdrY  = py + S(18);
         const float iconS = S(28);
@@ -1121,7 +1144,7 @@ void PadCommanderWindow::RenderLayered() {
             g.DrawImage(static_cast<Gdiplus::Bitmap*>(m_iconBmp), px + padX, hdrY, iconS, iconS);
         }
         g.DrawString(L"PadCommander", -1, &fTitle,
-                     Gdiplus::RectF(px + padX + S(40), hdrY - S(2), S(260), S(32)), &sfLeft, &priBrush);
+                     Gdiplus::RectF(px + padX + S(40), hdrY - S(2), S(260), S(32)), &sh.sfLeft, &priBrush);
 
         const float clsS = S(34);
         const float clsX = px + pw - padX - clsS;
@@ -1139,9 +1162,6 @@ void PadCommanderWindow::RenderLayered() {
         g.DrawLine(&clsPen, ccx - crd, ccy - crd, ccx + crd, ccy + crd);
         g.DrawLine(&clsPen, ccx + crd, ccy - crd, ccx - crd, ccy + crd);
 
-        // ====================================================================
-        // Dual Panes with Smooth Active Focus Crossfade & Inertial Scrolling
-        // ====================================================================
         const float panesTop = py + S(66);
         const float panesH   = ph - S(90);
         const float paneGap  = S(16);
@@ -1161,25 +1181,23 @@ void PadCommanderWindow::RenderLayered() {
             Gdiplus::Pen pp(paneBorderCol, S(1.0f + 0.65f * focus));
             PcDrawRoundRect(g, pp, x, panesTop, paneW, panesH, paneR);
 
-            // Pane Path Header (46px)
             const float hdrH = S(46);
             std::wstring hdrText = pane.path.empty() ? L"此电脑" : pane.path;
             Gdiplus::SolidBrush hdrBrush(PcLerpColor(PC_TEXT_SEC, PC_TEXT_PRI, focus));
             g.DrawString(hdrText.c_str(), -1, &fPaneHdr,
                          Gdiplus::RectF(x + S(16), panesTop, paneW - S(74), hdrH),
-                         &sfPath, &hdrBrush);
+                         &sh.sfPath, &hdrBrush);
 
             if (!pane.marked.empty()) {
                 wchar_t mk[24]{};
                 swprintf(mk, std::size(mk), L"已选 %d", static_cast<int>(pane.marked.size()));
                 g.DrawString(mk, -1, &fMeta,
-                             Gdiplus::RectF(x + paneW - S(72), panesTop, S(56), hdrH), &sfRight, &greenBrush);
+                             Gdiplus::RectF(x + paneW - S(72), panesTop, S(56), hdrH), &sh.sfRight, &greenBrush);
             }
 
             Gdiplus::Pen dp(PC_DIVIDER, S(1.0f));
             g.DrawLine(&dp, x + S(14), panesTop + hdrH, x + paneW - S(14), panesTop + hdrH);
 
-            // Clipped inertial scrolling list viewport
             const float listTop = panesTop + hdrH + S(8);
             const float listH   = panesH - hdrH - S(16);
             const float rowH    = listH / static_cast<float>(PC_VISIBLE_ROWS);
@@ -1187,16 +1205,20 @@ void PadCommanderWindow::RenderLayered() {
             if (pane.entries.empty()) {
                 std::wstring em = pane.errorMsg.empty() ? L"空文件夹" : pane.errorMsg;
                 g.DrawString(em.c_str(), -1, &fItem,
-                             Gdiplus::RectF(x, listTop + listH * 0.38f, paneW, S(34)), &sfCenter, &mutedBrush);
+                             Gdiplus::RectF(x, listTop + listH * 0.38f, paneW, S(34)), &sh.sfCenter, &mutedBrush);
             } else {
                 const int   n       = static_cast<int>(pane.entries.size());
                 const float scrollF = m_scrollSpring[p].value;
+                const float slideX  = S(m_paneSlide[p].value);
                 const float rx      = x + S(8);
                 const float rw      = paneW - S(22);
                 const float rh      = rowH - S(4);
 
                 Gdiplus::GraphicsState clipState = g.Save();
                 g.SetClip(Gdiplus::RectF(x + S(4), listTop - S(2), paneW - S(16), listH + S(4)));
+                if (std::fabs(slideX) > 0.1f) {
+                    g.TranslateTransform(slideX, 0.0f);
+                }
 
                 // Smooth gliding Xbox-green row selection highlight behind rows
                 if (focus > 0.02f) {
@@ -1251,24 +1273,39 @@ void PadCommanderWindow::RenderLayered() {
                         case EntryKind::File:       DrawFileGlyph  (g, icx, icy, ics, icCol); break;
                     }
 
-                    const float metaW = e.meta.empty() ? 0.0f : S(78);
+                    const float metaW = e.meta.empty() ? 0.0f : S(82);
                     const float tx    = rx + S(44);
                     const float tw    = rw - S(52) - metaW;
 
-                    g.DrawString(e.name.c_str(), -1, sel ? &fItemBold : &fItem,
-                                 Gdiplus::RectF(tx, ry, tw, rh), &sfLeft,
-                                 (sel || marked) ? &priBrush : &secBrush);
+                    if (e.kind == EntryKind::Drive && e.usedFraction >= 0.0f) {
+                        // Drive label slightly raised + razor-thin Apple-style storage bar beneath
+                        g.DrawString(e.name.c_str(), -1, sel ? &fItemBold : &fItem,
+                                     Gdiplus::RectF(tx, ry + S(2), tw, rh - S(12)), &sh.sfLeft,
+                                     (sel || marked) ? &priBrush : &secBrush);
+                        const float barY = ry + rh - S(8);
+                        const float barH = S(3.0f);
+                        const float barW = std::min(tw, S(180));
+                        Gdiplus::SolidBrush trB(Gdiplus::Color(255, 44, 48, 56));
+                        PcFillRoundRect(g, trB, tx, barY, barW, barH, barH * 0.5f);
+                        const float uf = std::max(0.02f, std::min(1.0f, e.usedFraction));
+                        Gdiplus::Color fillC = (uf >= 0.90f) ? Gdiplus::Color(255, 224, 76, 76) : PC_GREEN;
+                        Gdiplus::SolidBrush flB(fillC);
+                        PcFillRoundRect(g, flB, tx, barY, std::max(barH, barW * uf), barH, barH * 0.5f);
+                    } else {
+                        g.DrawString(e.name.c_str(), -1, sel ? &fItemBold : &fItem,
+                                     Gdiplus::RectF(tx, ry, tw, rh), &sh.sfLeft,
+                                     (sel || marked) ? &priBrush : &secBrush);
+                    }
 
                     if (!e.meta.empty()) {
                         g.DrawString(e.meta.c_str(), -1, &fMeta,
                                      Gdiplus::RectF(rx + rw - metaW - S(8), ry, metaW, rh),
-                                     &sfRight, &mutedBrush);
+                                     &sh.sfRight, &mutedBrush);
                     }
                 }
 
                 g.Restore(clipState);
 
-                // Smooth spring scrollbar thumb
                 if (n > PC_VISIBLE_ROWS) {
                     const float sbx = x + paneW - S(9);
                     const float sbw = S(3.5f);
@@ -1283,9 +1320,6 @@ void PadCommanderWindow::RenderLayered() {
             }
         }
 
-        // ====================================================================
-        // iOS Spring Actions Sheet Popover (triggered by Y / F9)
-        // ====================================================================
         const float mp = std::max(0.0f, std::min(1.2f, m_menuSpring.value));
         if (mp > 0.015f) {
             const float mpClamped = std::min(1.0f, mp);
@@ -1313,7 +1347,7 @@ void PadCommanderWindow::RenderLayered() {
             PcDrawRoundRect(g, mbdr, mx, my, mw, mh, S(20));
 
             g.DrawString(L"操作", -1, &fTitle,
-                         Gdiplus::RectF(mx + S(20), my + S(12), mw - S(40), S(34)), &sfLeft, &priBrush);
+                         Gdiplus::RectF(mx + S(20), my + S(12), mw - S(40), S(34)), &sh.sfLeft, &priBrush);
 
             const wchar_t* menuLabels[PA_COUNT] = {
                 L"复制到另一侧",
@@ -1325,7 +1359,6 @@ void PadCommanderWindow::RenderLayered() {
                 L"关闭"
             };
 
-            // Gliding Xbox-green selection capsule inside Actions Sheet
             {
                 const float rx = mx + S(12);
                 const float rw = mw - S(24);
@@ -1344,7 +1377,7 @@ void PadCommanderWindow::RenderLayered() {
                                    static_cast<LONG>(rx + rw), static_cast<LONG>(ry + rh) };
                 const bool sel = (i == m_menuSel);
                 g.DrawString(menuLabels[i], -1, &fMenu,
-                             Gdiplus::RectF(rx + S(14), ry, rw - S(28), rh), &sfLeft,
+                             Gdiplus::RectF(rx + S(14), ry, rw - S(28), rh), &sh.sfLeft,
                              sel ? &priBrush : &secBrush);
             }
 
