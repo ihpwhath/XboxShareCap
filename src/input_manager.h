@@ -6,6 +6,9 @@
 #include <unordered_map>
 #include <vector>
 
+struct IDirectInput8W;
+struct IDirectInputDevice8W;
+
 class InputManager {
 public:
     InputManager() = default;
@@ -17,14 +20,27 @@ public:
     // Full teardown + re-register after sleep/hibernate resume or device reset
     void Reinitialize();
 
-    // Handle WM_INPUT and WM_INPUT_DEVICE_CHANGE on the main window
+    // Handle WM_INPUT and WM_INPUT_DEVICE_CHANGE on the main window (or forwarded from foreground UI)
     void HandleRawInput(HRAWINPUT hRawInput);
     void HandleDeviceChange(WPARAM wParam, HANDLE hDevice);
+
+    // 3-API OS-level Foreground Controller Shield (Kernel RawInput + GameInputSvc + DirectInput8).
+    // Pass the active foreground XboxShareCap UI HWND (Overlay, PadCommander, or Settings),
+    // or nullptr to release exclusivity immediately back to games / Steam Big Picture Mode.
+    void SetForegroundShield(HWND activeFgHwnd);
+    void MaintainForegroundShield();
+    HWND GetShieldHwnd() const { return m_shieldHwnd; }
+
+    // True when physical XInput buttons/triggers/sticks were active within windowMs (guards synthetic keys)
+    bool IsGamepadActiveRecently(ULONGLONG windowMs = 280) const;
+
+    // True while any physical controller button/trigger/Guide/Share is held down (prevents close bleed-through)
+    bool AreAnyGamepadButtonsDown() const;
 
     // Optional XInput fallback polling (called only when fallbackMode != FALLBACK_NONE or Guide backup needed)
     void PollXInputFallback(int fallbackMode, bool pollGuideBackup);
 
-    // Poll controller D-Pad / Left Stick / A / B / X / Y / LB / RB while Overlay or PadCommander is open
+    // Poll controller D-Pad / Left Stick / A / B / X / Y / LB / RB while any XboxShareCap UI is active
     OverlayNavKey PollOverlayNav();
     void ResetOverlayNavState();
 
@@ -54,8 +70,16 @@ private:
 
     bool InitGameInput();
     void ShutdownGameInput();
+    void ApplyGameInputShield(bool exclusiveForeground);
+
     bool InitRawInput();
     void ShutdownRawInput();
+    bool ApplyRawInputMode(HWND shieldHwnd);
+
+    void AcquireDirectInputShield(HWND shieldHwnd);
+    void ReleaseDirectInputShield();
+    void ShutdownDirectInput();
+
     void InitXInput();
     void ShutdownXInput();
     void SetAllMotors(WORD leftSpeed, WORD rightSpeed);
@@ -70,7 +94,8 @@ private:
         GameInputSystemButtons currentButtons,
         GameInputSystemButtons previousButtons);
 
-    HWND    m_hwnd = nullptr;
+    HWND    m_hwnd       = nullptr;
+    HWND    m_shieldHwnd = nullptr;
 
     // GameInput backend
     HMODULE                m_hGameInputDll    = nullptr;
@@ -86,6 +111,11 @@ private:
     std::unordered_map<HANDLE, CachedHidDev> m_hidCache;
     std::vector<BYTE> m_rawBuf;
     mutable std::vector<RAWINPUTDEVICELIST> m_devListScratch;
+
+    // DirectInput8 foreground-exclusive shield (dynamically loaded dinput8.dll)
+    HMODULE                            m_hDInputDll = nullptr;
+    IDirectInput8W*                    m_dinput     = nullptr;
+    std::vector<IDirectInputDevice8W*> m_diDevices;
 
     // XInput (dynamic, zero extra DLL dependencies)
     struct XInputGamepadEx {
@@ -122,7 +152,7 @@ private:
     UINT             m_hapticDur2Ms       = 0;
     bool             m_motorsRunning      = false;
 
-    // Edge-detection & directional repeat state for overlay / file browser navigation
+    // Edge-detection & directional repeat state for UI navigation
     bool             m_navPrevA           = false;
     bool             m_navPrevB           = false;
     bool             m_navPrevX           = false;
@@ -131,4 +161,5 @@ private:
     bool             m_navPrevRB          = false;
     OverlayNavKey    m_navHeldDir         = OVNAV_NONE;
     ULONGLONG        m_navDirNextMs       = 0;
+    ULONGLONG        m_lastPhysicalPadMs  = 0;
 };

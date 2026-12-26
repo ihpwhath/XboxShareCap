@@ -30,9 +30,12 @@ public:
     void ShowContextMenu(bool autoStartEnabled, bool isRecording);
 
     HICON GetAppIcon() const { return m_iconNormal; }
+    bool  IsAdded()    const { return m_added; }
+    bool  IsMenuOpen() const { return m_menuOpen; }
 
 private:
     HWND  m_hwnd       = nullptr;
     HICON m_iconNormal = nullptr;
     bool  m_added      = false;
+    bool  m_menuOpen   = false;
 };

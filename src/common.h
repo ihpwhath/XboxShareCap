@@ -21,7 +21,7 @@
 // Application identity
 inline constexpr wchar_t APP_NAME[]         = L"XboxShareCap";
 inline constexpr wchar_t APP_TITLE[]        = L"XboxShareCap";
-inline constexpr wchar_t APP_VERSION[]      = L"6.1.0";
+inline constexpr wchar_t APP_VERSION[]      = L"6.2.0";
 inline constexpr wchar_t WATCHDOG_MUTEX[]   = L"Local\\XboxShareCap_Watchdog_SingleInstance_v1";
 inline constexpr wchar_t WORKER_MUTEX[]     = L"Local\\XboxShareCap_Worker_SingleInstance_v1";
 inline constexpr wchar_t SHOW_UI_MSG_NAME[] = L"XboxShareCap_ShowSettingsWindow_v1";
@@ -35,6 +35,8 @@ enum AppMessages : UINT {
     WM_APP_GUIDE_STATE    = WM_APP + 5,  // WPARAM: 1=down 0=up, LPARAM: InputSource
     WM_APP_HOTKEY_DONE    = WM_APP + 10, // WPARAM: VK_F1 or VK_F9
     WM_APP_VSYNC          = WM_APP + 11, // Native DwmFlush VSync animation tick
+    WM_APP_ENFORCE_FOCUS  = WM_APP + 12, // Immediate <1ms foreground reclaim if game/Steam steals focus
+    WM_APP_UI_ACTIVATE    = WM_APP + 13, // Settings/UI activation state changed -> resync controller shield
 };
 
 // Timer IDs
@@ -53,6 +55,8 @@ enum AppTimers : UINT_PTR {
     TIMER_SHOT_SAVED      = 1016,
     TIMER_TOAST_PULSE     = 1017,
     TIMER_CONN_DEBOUNCE   = 1018,
+    TIMER_TRAY_RETRY      = 1019,
+    TIMER_FOCUS_GUARD     = 1020,
 };
 
 enum OverlayNavKey : int {

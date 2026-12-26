@@ -5,7 +5,7 @@
 namespace Config {
 
 AppConfig Load();
-bool Save(const AppConfig& cfg);
+bool Save(const AppConfig& cfg, bool syncAutoStart = true);
 
 bool IsAutoStartEnabled();
 bool SetAutoStartEnabled(bool enable);

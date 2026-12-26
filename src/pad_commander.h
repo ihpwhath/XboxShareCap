@@ -17,6 +17,8 @@ struct PadCommanderCallbacks {
     std::function<void(const std::wstring& leftDir, const std::wstring& rightDir)>               onPathsChanged;
     std::function<void(HapticCue)>                                                               onHaptic;
     std::function<void()>                                                                        onClosed;
+    std::function<bool()>                                                                        isGamepadActiveRecently;
+    std::function<bool()>                                                                        areGamepadButtonsDown;
 };
 
 // Native C++20 GPU Cyberpunk 2077 port of PadCommander (MIT License).
@@ -28,7 +30,7 @@ public:
     PadCommanderWindow() = default;
     ~PadCommanderWindow() { Destroy(); }
 
-    bool Create(HINSTANCE hInst, PadCommanderCallbacks cb);
+    bool Create(HINSTANCE hInst, HWND hostWnd, HICON appIcon, PadCommanderCallbacks cb);
     void Destroy();
 
     void SetInitialPaths(const std::wstring& leftDir, const std::wstring& rightDir);
@@ -39,10 +41,12 @@ public:
     void StepAnimation();
     void RefreshIfOnDrives();
 
-    bool     IsVisible() const { return m_visible && !m_closing; }
-    bool     IsWindowShown() const { return m_visible; }
-    HWND     GetHwnd() const { return m_hwnd; }
-    HMONITOR GetActiveMonitor() const { return m_activeMon; }
+    bool      IsVisible() const { return m_visible && !m_closing; }
+    bool      IsWindowShown() const { return m_visible; }
+    bool      IsModalShellBusy() const { return m_modalShellBusy; }
+    HWND      GetHwnd() const { return m_hwnd; }
+    HMONITOR  GetActiveMonitor() const { return m_activeMon; }
+    ULONGLONG GetShowTickMs() const { return m_showTickMs; }
 
     void HandleNav(OverlayNavKey key);
 
@@ -125,30 +129,34 @@ private:
     void Render();
     HitTarget HitTest(int x, int y) const;
 
-    HWND                  m_hwnd        = nullptr;
-    HINSTANCE             m_hInst       = nullptr;
-    HMONITOR              m_activeMon   = nullptr;
+    HWND                  m_hwnd           = nullptr;
+    HWND                  m_hostWnd        = nullptr;
+    HINSTANCE             m_hInst          = nullptr;
+    HMONITOR              m_activeMon      = nullptr;
     GpuSurface            m_surf;
-    UINT                  m_dpi         = 96;
-    float                 m_scale       = 1.0f;
-    float                 m_fontScale   = 0.0f;
+    UINT                  m_dpi            = 96;
+    float                 m_scale          = 1.0f;
+    float                 m_fontScale      = 0.0f;
 
-    IDWriteTextFormat*    m_fmtTitle    = nullptr;
-    IDWriteTextFormat*    m_fmtMicro    = nullptr;
-    IDWriteTextFormat*    m_fmtPath     = nullptr;
-    IDWriteTextFormat*    m_fmtRow      = nullptr;
-    IDWriteTextFormat*    m_fmtMeta     = nullptr;
-    IDWriteTextFormat*    m_fmtBadge    = nullptr;
-    IDWriteTextFormat*    m_fmtMenu     = nullptr;
+    IDWriteTextFormat*    m_fmtTitle       = nullptr;
+    IDWriteTextFormat*    m_fmtMicro       = nullptr;
+    IDWriteTextFormat*    m_fmtPath        = nullptr;
+    IDWriteTextFormat*    m_fmtRow         = nullptr;
+    IDWriteTextFormat*    m_fmtMeta        = nullptr;
+    IDWriteTextFormat*    m_fmtBadge       = nullptr;
+    IDWriteTextFormat*    m_fmtMenu        = nullptr;
 
     // Lazy GPU Shell Icon Cache for real .lnk / .exe / .url icons (zero stutter, <2MB VRAM cap)
     std::unordered_map<std::wstring, ID2D1Bitmap*> m_iconCache;
-    uint32_t              m_iconCacheGen = 0;
+    uint32_t              m_iconCacheGen   = 0;
 
-    bool                  m_visible     = false;
-    bool                  m_closing     = false;
-    bool                  m_animating   = false;
-    bool                  m_initialized = false;
+    bool                  m_visible        = false;
+    bool                  m_closing        = false;
+    bool                  m_animating      = false;
+    bool                  m_initialized    = false;
+    bool                  m_modalShellBusy = false;
+    ULONGLONG             m_showTickMs     = 0;
+    ULONGLONG             m_closeStartMs   = 0;
     std::wstring          m_initLeftDir;
     std::wstring          m_initRightDir;
 

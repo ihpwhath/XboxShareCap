@@ -153,27 +153,36 @@ bool RunShellFileOp(UINT func, const std::vector<std::wstring>& srcs, const std:
 
 } // namespace
 
-bool PadCommanderWindow::Create(HINSTANCE hInst, PadCommanderCallbacks cb) {
-    m_hInst = hInst;
-    m_cb    = std::move(cb);
+bool PadCommanderWindow::Create(HINSTANCE hInst, HWND hostWnd, HICON appIcon, PadCommanderCallbacks cb) {
+    m_hInst   = hInst;
+    m_hostWnd = hostWnd;
+    m_cb      = std::move(cb);
 
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
     wc.style         = CS_DBLCLKS;
     wc.lpfnWndProc   = WndProcStatic;
     wc.hInstance     = hInst;
+    wc.hIcon         = appIcon;
+    wc.hIconSm       = appIcon;
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = PC_WND_CLASS;
     RegisterClassExW(&wc);
 
     m_hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOPMOST | WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
         PC_WND_CLASS,
         L"PadCommander",
         WS_POPUP,
         0, 0, 100, 100,
         nullptr, nullptr, hInst, this);
-    if (m_hwnd) m_surf.BindWindow(m_hwnd);
+    if (m_hwnd) {
+        m_surf.BindWindow(m_hwnd);
+        if (appIcon) {
+            SendMessageW(m_hwnd, WM_SETICON, ICON_BIG,   reinterpret_cast<LPARAM>(appIcon));
+            SendMessageW(m_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon));
+        }
+    }
     return m_hwnd != nullptr;
 }
 
@@ -381,11 +390,12 @@ void PadCommanderWindow::Show() {
         }
     }
 
-    m_menuOpen = false;
-    m_menuSel  = 0;
-    m_hover    = {-1, 0, -1};
-    m_visible  = true;
-    m_closing  = false;
+    m_menuOpen   = false;
+    m_menuSel    = 0;
+    m_hover      = {-1, 0, -1};
+    m_visible    = true;
+    m_closing    = false;
+    m_showTickMs = GetTickCount64();
 
     m_openSpring.target = 1.0f;
     m_menuSpring.Snap(0.0f);
@@ -406,6 +416,7 @@ void PadCommanderWindow::Show() {
 void PadCommanderWindow::Hide() {
     if (!m_hwnd || !m_visible || m_closing) return;
     m_closing           = true;
+    m_closeStartMs      = GetTickCount64();
     m_menuOpen          = false;
     m_menuSpring.target = 0.0f;
     m_openSpring.target = 0.0f;
@@ -454,6 +465,12 @@ void PadCommanderWindow::StepAnimation() {
     if (m_closing) {
         moving |= m_openSpring.Step(dt, 0.16f, 0.96f);
         if (m_openSpring.value <= 0.02f) {
+            m_openSpring.Snap(0.0f);
+            Render();
+            const bool padHeld = (m_cb.areGamepadButtonsDown && m_cb.areGamepadButtonsDown());
+            if (padHeld && (GetTickCount64() - m_closeStartMs < 420)) {
+                return;
+            }
             FinishHide();
             return;
         }
@@ -729,9 +746,11 @@ void PadCommanderWindow::OpenSelected() {
 
     EmitHaptic(HapticCue::Confirm);
     std::wstring workDir = ParentOf(e.fullPath);
+    m_modalShellBusy = true;
     HINSTANCE res = ShellExecuteW(
         nullptr, L"open", e.fullPath.c_str(), nullptr,
         workDir.empty() ? nullptr : workDir.c_str(), SW_SHOWNORMAL);
+    m_modalShellBusy = false;
     const bool ok = reinterpret_cast<INT_PTR>(res) > 32;
     if (ok) HideImmediate();
     if (m_cb.onLaunched) m_cb.onLaunched(e.name, e.fullPath, e.kind == EntryKind::Executable, ok);
@@ -835,7 +854,9 @@ void PadCommanderWindow::ExecuteMenuAction(int idx) {
                 toast(realDst.empty() ? L"另一侧请先进入文件夹" : L"未选中文件", true);
             } else {
                 const bool isMove = (idx == PA_MOVE);
+                m_modalShellBusy = true;
                 bool ok = RunShellFileOp(isMove ? FO_MOVE : FO_COPY, files, realDst, true);
+                m_modalShellBusy = false;
                 EmitHaptic(ok ? HapticCue::Confirm : HapticCue::Warning);
                 toast(ok ? (isMove ? L"已移动" : L"已复制") : (isMove ? L"移动失败" : L"复制失败"), !ok);
                 LoadPaneDir(src, src.path);
@@ -850,7 +871,9 @@ void PadCommanderWindow::ExecuteMenuAction(int idx) {
                 EmitHaptic(HapticCue::Warning);
                 toast(L"未选中文件", true);
             } else {
+                m_modalShellBusy = true;
                 bool ok = RunShellFileOp(FO_DELETE, files, L"", true);
+                m_modalShellBusy = false;
                 EmitHaptic(ok ? HapticCue::Confirm : HapticCue::Warning);
                 toast(ok ? L"已移入回收站" : L"删除失败", !ok);
                 LoadPaneDir(src, src.path);
@@ -1054,6 +1077,51 @@ LRESULT PadCommanderWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (m_visible) Render();
             return 0;
 
+        case WM_INPUT:
+            if (m_hostWnd) {
+                SendMessageW(m_hostWnd, msg, wParam, lParam);
+            }
+            return DefWindowProcW(m_hwnd, msg, wParam, lParam);
+
+        case WM_INPUT_DEVICE_CHANGE:
+            if (m_hostWnd) {
+                return SendMessageW(m_hostWnd, msg, wParam, lParam);
+            }
+            break;
+
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) == WA_INACTIVE && m_visible && !m_closing && !m_modalShellBusy) {
+                HWND newWnd = reinterpret_cast<HWND>(lParam);
+                DWORD newPid = 0;
+                if (newWnd) GetWindowThreadProcessId(newWnd, &newPid);
+                if (newPid == GetCurrentProcessId() && newWnd != nullptr) {
+                    return 0;
+                }
+
+                const bool userKeySwitch =
+                    ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) ||
+                    ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                    ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+
+                bool userMouseOutside = false;
+                if ((GetTickCount64() - m_showTickMs > 320) &&
+                    (((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                     ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0))) {
+                    POINT pt{};
+                    RECT  wr{};
+                    if (GetCursorPos(&pt) && GetWindowRect(m_hwnd, &wr) && !PtInRect(&wr, pt)) {
+                        userMouseOutside = true;
+                    }
+                }
+
+                if (userKeySwitch || userMouseOutside) {
+                    Hide();
+                } else if (m_hostWnd) {
+                    PostMessageW(m_hostWnd, WM_APP_ENFORCE_FOCUS, 0, 0);
+                }
+            }
+            return 0;
+
         case WM_CAPTURECHANGED:
             return 0;
 
@@ -1160,6 +1228,9 @@ LRESULT PadCommanderWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_KEYDOWN:
+            if (m_cb.isGamepadActiveRecently && m_cb.isGamepadActiveRecently()) {
+                return 0;
+            }
             switch (wParam) {
                 case VK_UP:     HandleNav(OVNAV_UP);    return 0;
                 case VK_DOWN:   HandleNav(OVNAV_DOWN);  return 0;

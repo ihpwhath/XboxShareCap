@@ -27,7 +27,7 @@ LDFLAGS  := -municode -mwindows -O3 -march=x86-64-v2 -flto=auto -static -static-
             -Wl,--gc-sections -s
 
 LIBS     := -luser32 -lgdi32 -ldwmapi -ld3d11 -ld2d1 -ldwrite -ldcomp -ldxgi \
-            -lshell32 -lole32 -ladvapi32 -lhid -lwtsapi32 -luuid
+            -lshell32 -lole32 -ladvapi32 -lhid -lwtsapi32 -luuid -ldinput8 -ldxguid
 
 all: $(TARGET)
 

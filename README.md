@@ -6,7 +6,7 @@
 
 *单文件 `1.6 MB` · 纯原生 C++20 / Direct2D 144Hz GPU 渲染 · 100% 离线零遥测 · 绿色免安装*
 
-[![Release](https://img.shields.io/badge/Release-v6.1.0-FCEE0A?style=flat-square&logo=github&logoColor=000)](https://github.com/ihpwhath/XboxShareCap/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v6.2.0-FCEE0A?style=flat-square&logo=github&logoColor=000)](https://github.com/ihpwhath/XboxShareCap/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-LTSC%20%2F%20x64-00F0FF?style=flat-square&logo=windows11&logoColor=000)](#快速上手)
 [![Engine](https://img.shields.io/badge/GPU-Direct2D%20%2B%20DirectComposition-FF344E?style=flat-square)](#核心特性)
 [![Size](https://img.shields.io/badge/Single%20EXE-1.6%20MB%20Offline-180A10?style=flat-square)](#快速上手)
@@ -18,7 +18,7 @@
 
 <br />
 
-<img src="docs/preview_v6_2077.png" alt="XboxShareCap v6.1 Night City 2077 UI 预览" width="100%" />
+<img src="docs/preview_v6_2077.png" alt="XboxShareCap v6.2 Night City 2077 UI 预览" width="100%" />
 
 </div>
 
@@ -47,10 +47,10 @@
   - 专为手柄打造的悬浮双栏浏览器，根目录内置合并版 **`开始菜单`**（自动汇总所有用户与当前用户的快捷方式）、合并版 **`桌面`**、下载、文档及全部本地磁盘。
   - **真实 `.lnk` / `.exe` / `.url` 彩色图标 GPU 渲染**：通过系统 `SHGetFileInfoW` 按需提取高清图标并缓存到 Direct2D GPU 位图，快速滚动依然丝滑。
 
-- **🛡️ 极简可靠，零侵入守护**
-  - **100% 离线单文件**：静态编译仅依赖 14 个 Windows 11 系统自带 DLL，**无任何网络库（无 WinHTTP / WinINet / Winsock）**，不上传任何数据。
-  - **自动守护 & 休眠唤醒恢复**：内置无感看门狗崩溃自动拉起，电脑睡眠/休眠唤醒后自动重连手柄监听。
-  - **纯净前台焦点控制**：呼出浮层时仅做标准窗口焦点切换、关闭后归还前台，**绝不挂起进程、绝不 DLL 注入、不断网不卡音频、绝不触碰反作弊**。
+- **🛡️ 四层原生前台手柄焦点隔离（v6.2 全新升级）**
+  - **所有前置页面全覆盖**：无论是 **Kiroshi 浮层**、**PadCommander 双栏文件管理** 还是处于前台的 **Cyberdeck 设置面板**，均支持手柄直接操控并彻底隔离后台。
+  - **OS 原生四重仲裁（零挂起、零注入、不碰反作弊）**：`WS_EX_APPWINDOW` 真实前台身份 + `<1ms` 防 Steam 西瓜键抢焦点守护 + Windows 内核前台 `RawInput` 接管（切断 `RIDEV_EXINPUTSINK` 后台通道）+ `GameInputSvc` 前台独占策略 + `DirectInput8` `DISCL_EXCLUSIVE | DISCL_FOREGROUND` 前台独占锁 + 关闭界面按键松开防穿透保护。后台游戏与 **Steam 大屏幕模式** 在本软件前置时均不再误响应手柄。
+  - **真静默开机自启动**：三重自启保障（`HKCU\Run` + `StartupApproved` 自动解锁 + 启动文件夹快捷方式回退 + 管理员权限自动注册登录计划任务），开机静默驻留托盘不弹窗；移动 `.exe` 位置自动自愈路径。
 
 ---
 
@@ -60,12 +60,9 @@
 2. 双击运行，首次启动自动打开 **Cyberdeck 设置面板**：可按需开启 **长按分享键录屏**、**开机自动启动**、**灵动岛提示**、**手柄触觉反馈**，完成后点击「隐藏到托盘」即可常驻后台。
 3. 截图与录屏通过触发 **NVIDIA App / GeForce Experience** 游戏内覆盖层快捷键实现（默认 `Alt+F1` 截图、`Alt+F9` 录屏），请确保 NVIDIA 覆盖层处于开启状态。
 
-> **v6.1.0 文件校验**
-> - 文件大小：`1,588,736 bytes`（约 `1.52 MiB`）
-> - `SHA-256`：`ad2682e5c5338fdc5d8165f18c85112fba4dd42f9141a9feff03526252c53267`
-
-> **💡 小贴士（关于联机/单机游戏响应手柄）**
-> 浮层展开时会接管 Windows 前台窗口焦点。部分 3A 游戏（如 *GTA V*）支持在后台依然读取手柄输入；若希望切出浮窗时游戏完全停止响应，可在游戏自身设置中开启 **「失去焦点时暂停游戏 (Pause Game On Focus Loss)」** 即可完美配合。
+> **v6.2.0 文件校验（Personal Xbox Icon Edition）**
+> - 文件大小：`1,633,280 bytes`（约 `1.56 MiB`）
+> - `SHA-256`：`281a62f9faa208d01437f94cbc31016292e83afcc32ceb63b8ae29714d46a20a`
 
 ---
 

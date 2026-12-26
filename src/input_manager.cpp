@@ -1,5 +1,10 @@
 #include "input_manager.h"
 
+#ifndef DIRECTINPUT_VERSION
+#define DIRECTINPUT_VERSION 0x0800
+#endif
+#include <dinput.h>
+
 extern "C" {
 #include <hidsdi.h>
 #include <hidpi.h>
@@ -9,7 +14,9 @@ extern "C" {
 namespace {
 constexpr DWORD  MS_VENDOR_ID       = 0x045E;
 constexpr USHORT USAGE_PAGE_GENERIC = 0x01;
+constexpr USHORT USAGE_JOYSTICK     = 0x04;
 constexpr USHORT USAGE_GAMEPAD      = 0x05;
+constexpr USHORT USAGE_MULTIAXIS    = 0x08;
 constexpr USHORT USAGE_PAGE_CONSUMER = 0x0C;
 constexpr USHORT USAGE_CONSUMER_CTL  = 0x01;
 constexpr USHORT USAGE_CONSUMER_REC  = 0x00B2; // Xbox Series Share button over BT HID
@@ -29,6 +36,12 @@ constexpr WORD XINPUT_BTN_B          = 0x2000;
 constexpr WORD XINPUT_BTN_X          = 0x4000;
 constexpr WORD XINPUT_BTN_Y          = 0x8000;
 
+constexpr GUID kIID_IDirectInput8W = {
+    0xBF798031, 0x483A, 0x4DA2, { 0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00 }
+};
+
+using DirectInput8CreateFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
+
 bool IsKnownXboxBluetoothPid(DWORD pid) {
     // 0x0B13 = Xbox Series X|S (BLE), 0x02FD / 0x02E0 = Xbox One S BT,
     // 0x0B20 / 0x0B05 / 0x0B22 = Elite 2 / Adaptive BT
@@ -41,6 +54,19 @@ bool IsKnownXboxUsbOrAdapterPid(DWORD pid) {
     return pid == 0x0B12 || pid == 0x02FF || pid == 0x02EA || pid == 0x02DD ||
            pid == 0x02E3 || pid == 0x0B00 || pid == 0x0B0A;
 }
+
+void RemoveAllControllerRawInputTlcs() {
+    RAWINPUTDEVICE rem[4]{};
+    rem[0] = { USAGE_PAGE_GENERIC,  USAGE_GAMEPAD,      RIDEV_REMOVE, nullptr };
+    rem[1] = { USAGE_PAGE_GENERIC,  USAGE_JOYSTICK,     RIDEV_REMOVE, nullptr };
+    rem[2] = { USAGE_PAGE_GENERIC,  USAGE_MULTIAXIS,    RIDEV_REMOVE, nullptr };
+    rem[3] = { USAGE_PAGE_CONSUMER, USAGE_CONSUMER_CTL, RIDEV_REMOVE, nullptr };
+    if (!RegisterRawInputDevices(rem, 4, sizeof(RAWINPUTDEVICE))) {
+        for (auto& r : rem) {
+            RegisterRawInputDevices(&r, 1, sizeof(RAWINPUTDEVICE));
+        }
+    }
+}
 } // namespace
 
 InputManager::~InputManager() {
@@ -48,7 +74,8 @@ InputManager::~InputManager() {
 }
 
 bool InputManager::Initialize(HWND hwnd) {
-    m_hwnd = hwnd;
+    m_hwnd       = hwnd;
+    m_shieldHwnd = nullptr;
     InitXInput();
     InitGameInput();
     InitRawInput();
@@ -56,6 +83,8 @@ bool InputManager::Initialize(HWND hwnd) {
 }
 
 void InputManager::Shutdown() {
+    m_shieldHwnd = nullptr;
+    ShutdownDirectInput();
     ShutdownGameInput();
     ShutdownRawInput();
     ShutdownXInput();
@@ -63,6 +92,8 @@ void InputManager::Shutdown() {
 }
 
 void InputManager::Reinitialize() {
+    HWND savedShield = (m_shieldHwnd && IsWindow(m_shieldHwnd)) ? m_shieldHwnd : nullptr;
+
     // Release any stuck virtual down states first
     if (m_rawShareDown && m_hwnd) {
         m_rawShareDown = false;
@@ -85,11 +116,66 @@ void InputManager::Reinitialize() {
         PostMessageW(m_hwnd, WM_APP_GUIDE_STATE, 0, SRC_GAMEINPUT);
     }
 
+    m_shieldHwnd = nullptr;
+    ReleaseDirectInputShield();
     ShutdownGameInput();
     ShutdownRawInput();
 
     InitGameInput();
     InitRawInput();
+
+    if (savedShield) {
+        SetForegroundShield(savedShield);
+    }
+}
+
+void InputManager::SetForegroundShield(HWND activeFgHwnd) {
+    if (activeFgHwnd && !IsWindow(activeFgHwnd)) {
+        activeFgHwnd = nullptr;
+    }
+    if (m_shieldHwnd == activeFgHwnd) {
+        return;
+    }
+    m_shieldHwnd = activeFgHwnd;
+
+    // 1. Kernel win32kfull.sys RawInput: switch between foreground consumer (blocks RIDEV_EXINPUTSINK
+    //    background listeners like Steam, Steam Big Picture & SDL2/SDL3) and passive background sink.
+    ApplyRawInputMode(m_shieldHwnd);
+
+    // 2. GameInputSvc: claim ExclusiveForegroundInput + Guide + Share while our UI owns foreground.
+    ApplyGameInputShield(m_shieldHwnd != nullptr);
+
+    // 3. DirectInput8: acquire attached game controllers with DISCL_EXCLUSIVE | DISCL_FOREGROUND.
+    if (m_shieldHwnd) {
+        AcquireDirectInputShield(m_shieldHwnd);
+    } else {
+        ReleaseDirectInputShield();
+    }
+}
+
+void InputManager::MaintainForegroundShield() {
+    if (!m_shieldHwnd || !IsWindow(m_shieldHwnd)) {
+        if (m_shieldHwnd) SetForegroundShield(nullptr);
+        return;
+    }
+
+    // Actively consume GameInput foreground stream so GameInputSvc enforces foreground exclusivity
+    if (m_gameInputActive && m_gameInput) {
+        IGameInputReading* reading = nullptr;
+        if (SUCCEEDED(m_gameInput->GetCurrentReading(GameInputKindGamepad, nullptr, &reading)) && reading) {
+            reading->Release();
+        }
+    }
+
+    // Keep DirectInput8 DISCL_EXCLUSIVE | DISCL_FOREGROUND lock active once window finishes activation
+    for (auto* dev : m_diDevices) {
+        if (!dev) continue;
+        if (FAILED(dev->Poll())) {
+            if (SUCCEEDED(dev->Acquire())) {
+                dev->Poll();
+            }
+        }
+    }
 }
 
 bool InputManager::InitGameInput() {
@@ -132,12 +218,7 @@ bool InputManager::InitGameInput() {
         return false;
     }
 
-    // Enable background input + background Guide & Share button events
-    m_gameInput->SetFocusPolicy(GameInputEnableBackgroundInput);
-    m_gameInput->SetFocusPolicy(static_cast<GameInputFocusPolicy>(
-        GameInputEnableBackgroundInput |
-        GameInputEnableBackgroundGuideButton |
-        GameInputEnableBackgroundShareButton));
+    ApplyGameInputShield(false);
 
     m_giToken = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
     hr = m_gameInput->RegisterSystemButtonCallback(
@@ -160,8 +241,32 @@ bool InputManager::InitGameInput() {
     return true;
 }
 
+void InputManager::ApplyGameInputShield(bool exclusiveForeground) {
+    if (!m_gameInput) return;
+    if (exclusiveForeground) {
+        m_gameInput->SetFocusPolicy(static_cast<GameInputFocusPolicy>(
+            GameInputExclusiveForegroundInput |
+            GameInputExclusiveForegroundGuideButton |
+            GameInputExclusiveForegroundShareButton |
+            GameInputEnableBackgroundInput |
+            GameInputEnableBackgroundGuideButton |
+            GameInputEnableBackgroundShareButton));
+        IGameInputReading* reading = nullptr;
+        if (SUCCEEDED(m_gameInput->GetCurrentReading(GameInputKindGamepad, nullptr, &reading)) && reading) {
+            reading->Release();
+        }
+    } else {
+        m_gameInput->SetFocusPolicy(GameInputEnableBackgroundInput);
+        m_gameInput->SetFocusPolicy(static_cast<GameInputFocusPolicy>(
+            GameInputEnableBackgroundInput |
+            GameInputEnableBackgroundGuideButton |
+            GameInputEnableBackgroundShareButton));
+    }
+}
+
 void InputManager::ShutdownGameInput() {
     if (m_gameInput) {
+        ApplyGameInputShield(false);
         if (m_giToken != GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE) {
             m_gameInput->StopCallback(m_giToken);
             m_gameInput->UnregisterCallback(m_giToken, 3000000ULL);
@@ -205,21 +310,46 @@ bool InputManager::InitRawInput() {
     m_hidCache.clear();
     m_rawShareDown = false;
     m_rawGuideDown = false;
+    return ApplyRawInputMode(nullptr);
+}
 
-    if (!m_hwnd) return false;
+bool InputManager::ApplyRawInputMode(HWND shieldHwnd) {
+    if (!m_hwnd) {
+        m_rawInputActive = false;
+        return false;
+    }
 
+    RemoveAllControllerRawInputTlcs();
+
+    if (shieldHwnd && IsWindow(shieldHwnd)) {
+        // FOREGROUND CONSUMER REGISTRATION (NO RIDEV_INPUTSINK!):
+        // Per Windows RawInput kernel contract, when the foreground window registers these HID TLCs
+        // without RIDEV_INPUTSINK, win32kfull.sys blocks WM_INPUT delivery to ALL background
+        // RIDEV_EXINPUTSINK listeners (Steam, Steam Big Picture Mode, SDL2/SDL3, Chromium Gamepad).
+        RAWINPUTDEVICE rids[4]{};
+        rids[0] = { USAGE_PAGE_GENERIC,  USAGE_GAMEPAD,      RIDEV_DEVNOTIFY, shieldHwnd };
+        rids[1] = { USAGE_PAGE_GENERIC,  USAGE_JOYSTICK,     RIDEV_DEVNOTIFY, shieldHwnd };
+        rids[2] = { USAGE_PAGE_GENERIC,  USAGE_MULTIAXIS,    RIDEV_DEVNOTIFY, shieldHwnd };
+        rids[3] = { USAGE_PAGE_CONSUMER, USAGE_CONSUMER_CTL, RIDEV_DEVNOTIFY, shieldHwnd };
+
+        if (RegisterRawInputDevices(rids, 4, sizeof(RAWINPUTDEVICE))) {
+            m_rawInputActive = true;
+            return true;
+        }
+        bool anyOk = false;
+        for (auto& r : rids) {
+            if (RegisterRawInputDevices(&r, 1, sizeof(RAWINPUTDEVICE))) anyOk = true;
+        }
+        if (anyOk) {
+            m_rawInputActive = true;
+            return true;
+        }
+    }
+
+    // PASSIVE BACKGROUND SINK (zero interference with games when XboxShareCap UI is hidden)
     RAWINPUTDEVICE rids[2]{};
-    // 1. Gamepad collection (Xbox Series BT reports Consumer Record 0x0C/0x00B2 & AC Home 0x0C/0x0223)
-    rids[0].usUsagePage = USAGE_PAGE_GENERIC;
-    rids[0].usUsage     = USAGE_GAMEPAD;
-    rids[0].dwFlags     = RIDEV_INPUTSINK | RIDEV_DEVNOTIFY;
-    rids[0].hwndTarget  = m_hwnd;
-
-    // 2. Consumer Control collection (some firmware/BT stacks split Consumer usages into their own TLC)
-    rids[1].usUsagePage = USAGE_PAGE_CONSUMER;
-    rids[1].usUsage     = USAGE_CONSUMER_CTL;
-    rids[1].dwFlags     = RIDEV_INPUTSINK | RIDEV_DEVNOTIFY;
-    rids[1].hwndTarget  = m_hwnd;
+    rids[0] = { USAGE_PAGE_GENERIC,  USAGE_GAMEPAD,      RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, m_hwnd };
+    rids[1] = { USAGE_PAGE_CONSUMER, USAGE_CONSUMER_CTL, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, m_hwnd };
 
     if (RegisterRawInputDevices(rids, 2, sizeof(RAWINPUTDEVICE))) {
         m_rawInputActive = true;
@@ -235,23 +365,85 @@ bool InputManager::InitRawInput() {
 
 void InputManager::ShutdownRawInput() {
     if (m_rawInputActive) {
-        RAWINPUTDEVICE rids[2]{};
-        rids[0].usUsagePage = USAGE_PAGE_GENERIC;
-        rids[0].usUsage     = USAGE_GAMEPAD;
-        rids[0].dwFlags     = RIDEV_REMOVE;
-        rids[0].hwndTarget  = nullptr;
-
-        rids[1].usUsagePage = USAGE_PAGE_CONSUMER;
-        rids[1].usUsage     = USAGE_CONSUMER_CTL;
-        rids[1].dwFlags     = RIDEV_REMOVE;
-        rids[1].hwndTarget  = nullptr;
-
-        RegisterRawInputDevices(rids, 2, sizeof(RAWINPUTDEVICE));
+        RemoveAllControllerRawInputTlcs();
     }
     m_hidCache.clear();
     m_rawShareDown   = false;
     m_rawGuideDown   = false;
     m_rawInputActive = false;
+}
+
+void InputManager::AcquireDirectInputShield(HWND shieldHwnd) {
+    ReleaseDirectInputShield();
+    if (!shieldHwnd || !IsWindow(shieldHwnd)) return;
+
+    if (!m_dinput) {
+        if (!m_hDInputDll) {
+            m_hDInputDll = LoadLibraryW(L"dinput8.dll");
+        }
+        if (!m_hDInputDll) return;
+
+        auto pCreate = reinterpret_cast<DirectInput8CreateFn>(
+            reinterpret_cast<void*>(GetProcAddress(m_hDInputDll, "DirectInput8Create")));
+        if (!pCreate) return;
+
+        HRESULT hr = pCreate(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION,
+                             kIID_IDirectInput8W, reinterpret_cast<void**>(&m_dinput), nullptr);
+        if (FAILED(hr) || !m_dinput) {
+            m_dinput = nullptr;
+            return;
+        }
+    }
+
+    struct EnumCtx {
+        IDirectInput8W*                    dinput;
+        HWND                               hwnd;
+        std::vector<IDirectInputDevice8W*>* out;
+    } ctx{ m_dinput, shieldHwnd, &m_diDevices };
+
+    m_dinput->EnumDevices(
+        DI8DEVCLASS_GAMECTRL,
+        [](LPCDIDEVICEINSTANCEW lpddi, LPVOID pvRef) -> BOOL {
+            auto* c = static_cast<EnumCtx*>(pvRef);
+            if (!c || !c->dinput || !lpddi) return DIENUM_STOP;
+
+            IDirectInputDevice8W* dev = nullptr;
+            if (FAILED(c->dinput->CreateDevice(lpddi->guidInstance, &dev, nullptr)) || !dev) {
+                return DIENUM_CONTINUE;
+            }
+            if (SUCCEEDED(dev->SetDataFormat(&c_dfDIJoystick2)) &&
+                SUCCEEDED(dev->SetCooperativeLevel(c->hwnd, DISCL_EXCLUSIVE | DISCL_FOREGROUND))) {
+                dev->Acquire();
+                c->out->push_back(dev);
+            } else {
+                dev->Release();
+            }
+            return DIENUM_CONTINUE;
+        },
+        &ctx,
+        DIEDFL_ATTACHEDONLY);
+}
+
+void InputManager::ReleaseDirectInputShield() {
+    for (auto* dev : m_diDevices) {
+        if (dev) {
+            dev->Unacquire();
+            dev->Release();
+        }
+    }
+    m_diDevices.clear();
+}
+
+void InputManager::ShutdownDirectInput() {
+    ReleaseDirectInputShield();
+    if (m_dinput) {
+        m_dinput->Release();
+        m_dinput = nullptr;
+    }
+    if (m_hDInputDll) {
+        FreeLibrary(m_hDInputDll);
+        m_hDInputDll = nullptr;
+    }
 }
 
 InputManager::CachedHidDev* InputManager::GetOrCacheHidDevice(HANDLE hDev) {
@@ -418,6 +610,9 @@ void InputManager::HandleDeviceChange(WPARAM wParam, HANDLE hDevice) {
         }
     } else if (wParam == GIDC_ARRIVAL) {
         m_hidCache.erase(hDevice);
+        if (m_shieldHwnd && IsWindow(m_shieldHwnd)) {
+            AcquireDirectInputShield(m_shieldHwnd);
+        }
     }
     if (m_hwnd) {
         PostMessageW(m_hwnd, WM_APP_DEVICE_REFRESH, 0, 0);
@@ -576,12 +771,40 @@ void InputManager::PollXInputFallback(int fallbackMode, bool pollGuideBackup) {
     }
 }
 
+bool InputManager::IsGamepadActiveRecently(ULONGLONG windowMs) const {
+    if (m_lastPhysicalPadMs == 0) return false;
+    const ULONGLONG now = GetTickCount64();
+    return (now >= m_lastPhysicalPadMs) && ((now - m_lastPhysicalPadMs) <= windowMs);
+}
+
+bool InputManager::AreAnyGamepadButtonsDown() const {
+    if (m_rawShareDown || m_rawGuideDown || m_xinputGuideDown || m_xinputFallbackDown) {
+        return true;
+    }
+    auto fn = m_xinputGetEx ? m_xinputGetEx : m_xinputGetState;
+    if (!fn) return false;
+
+    for (DWORD i = 0; i < 4; ++i) {
+        XInputStateEx st{};
+        if (fn(i, &st) == ERROR_SUCCESS) {
+            if (st.Gamepad.wButtons != 0 ||
+                st.Gamepad.bLeftTrigger > 45 ||
+                st.Gamepad.bRightTrigger > 45) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void InputManager::ResetOverlayNavState() {
     // Capture current button state as "already held" so opening overlay/browser never fires stale edges
     m_navPrevA = m_navPrevB = m_navPrevX = m_navPrevY = m_navPrevLB = m_navPrevRB = false;
-    m_navHeldDir   = OVNAV_NONE;
-    m_navDirNextMs = GetTickCount64() + 340;
-    auto fn = m_xinputGetState;
+    m_navHeldDir        = OVNAV_NONE;
+    const ULONGLONG now = GetTickCount64();
+    m_navDirNextMs      = now + 340;
+    m_lastPhysicalPadMs = now;
+    auto fn = m_xinputGetEx ? m_xinputGetEx : m_xinputGetState;
     if (!fn) return;
     for (DWORD i = 0; i < 4; ++i) {
         XInputStateEx st{};
@@ -606,16 +829,20 @@ void InputManager::ResetOverlayNavState() {
 }
 
 OverlayNavKey InputManager::PollOverlayNav() {
-    auto fn = m_xinputGetState;
+    auto fn = m_xinputGetEx ? m_xinputGetEx : m_xinputGetState;
     if (!fn) return OVNAV_NONE;
 
     bool btnA = false, btnB = false, btnX = false, btnY = false, btnLB = false, btnRB = false;
+    bool anyPhysical = false;
     OverlayNavKey curDir = OVNAV_NONE;
 
     for (DWORD i = 0; i < 4; ++i) {
         XInputStateEx st{};
         if (fn(i, &st) == ERROR_SUCCESS) {
             WORD b = st.Gamepad.wButtons;
+            if (b != 0 || st.Gamepad.bLeftTrigger > 45 || st.Gamepad.bRightTrigger > 45) {
+                anyPhysical = true;
+            }
             if (b & XINPUT_BTN_A)  btnA  = true;
             if (b & XINPUT_BTN_B)  btnB  = true;
             if (b & XINPUT_BTN_X)  btnX  = true;
@@ -623,24 +850,35 @@ OverlayNavKey InputManager::PollOverlayNav() {
             if (b & XINPUT_BTN_LB) btnLB = true;
             if (b & XINPUT_BTN_RB) btnRB = true;
 
+            int lx = static_cast<int>(st.Gamepad.sThumbLX);
+            int ly = static_cast<int>(st.Gamepad.sThumbLY);
+            int rx = static_cast<int>(st.Gamepad.sThumbRX);
+            int ry = static_cast<int>(st.Gamepad.sThumbRY);
+            int ax = lx < 0 ? -lx : lx;
+            int ay = ly < 0 ? -ly : ly;
+            int arx = rx < 0 ? -rx : rx;
+            int ary = ry < 0 ? -ry : ry;
+            if (ax > 14000 || ay > 14000 || arx > 14000 || ary > 14000) {
+                anyPhysical = true;
+            }
+
             if (curDir == OVNAV_NONE) {
                 if (b & XINPUT_BTN_DPAD_UP)         curDir = OVNAV_UP;
                 else if (b & XINPUT_BTN_DPAD_DOWN)  curDir = OVNAV_DOWN;
                 else if (b & XINPUT_BTN_DPAD_LEFT)  curDir = OVNAV_LEFT;
                 else if (b & XINPUT_BTN_DPAD_RIGHT) curDir = OVNAV_RIGHT;
-                else {
-                    int lx = static_cast<int>(st.Gamepad.sThumbLX);
-                    int ly = static_cast<int>(st.Gamepad.sThumbLY);
-                    int ax = lx < 0 ? -lx : lx;
-                    int ay = ly < 0 ? -ly : ly;
+                else if (ax > 18000 || ay > 18000) {
                     // Dominant-axis stick deadzone (18000) prevents diagonal jitter
-                    if (ax > 18000 || ay > 18000) {
-                        if (ay >= ax) curDir = (ly > 0) ? OVNAV_UP : OVNAV_DOWN;
-                        else          curDir = (lx < 0) ? OVNAV_LEFT : OVNAV_RIGHT;
-                    }
+                    if (ay >= ax) curDir = (ly > 0) ? OVNAV_UP : OVNAV_DOWN;
+                    else          curDir = (lx < 0) ? OVNAV_LEFT : OVNAV_RIGHT;
                 }
             }
         }
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    if (anyPhysical) {
+        m_lastPhysicalPadMs = now;
     }
 
     OverlayNavKey result = OVNAV_NONE;
@@ -658,7 +896,6 @@ OverlayNavKey InputManager::PollOverlayNav() {
     m_navPrevLB = btnLB;
     m_navPrevRB = btnRB;
 
-    const ULONGLONG now = GetTickCount64();
     if (curDir == OVNAV_NONE) {
         m_navHeldDir   = OVNAV_NONE;
         m_navDirNextMs = 0;

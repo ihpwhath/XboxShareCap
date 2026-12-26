@@ -10,7 +10,7 @@
 
 struct IGameInput;
 struct IGameInputDevice;
-struct IGameInputReading;
+struct IGameInputReading : public IUnknown {};
 struct IGameInputDispatcher;
 
 using GameInputCallbackToken = uint64_t;

@@ -72,26 +72,56 @@ struct AnimClock {
     }
 };
 
-// Reliably brings a window to the real foreground even when invoked from a background
-// GameInput/XInput callback while a game holds foreground focus.
+// Reliably brings a window to the real OS foreground even when invoked from a background
+// GameInput/RawInput/XInput callback while a fullscreen game or Steam Big Picture holds focus.
 inline void ForceForegroundWindow(HWND target) {
     if (!target || !IsWindow(target)) return;
 
-    HWND  fg    = GetForegroundWindow();
+    HWND fg = GetForegroundWindow();
+    if (fg == target) {
+        SetFocus(target);
+        return;
+    }
+
+    // Grant calling thread legitimate LastInput foreground permission in win32kfull.sys
+    // via a zero-delta mouse move (invisible, zero cursor motion, never triggers game Alt menus).
+    INPUT zeroMouse{};
+    zeroMouse.type       = INPUT_MOUSE;
+    zeroMouse.mi.dwFlags = MOUSEEVENTF_MOVE;
+    SendInput(1, &zeroMouse, sizeof(INPUT));
+
     DWORD myTid = GetCurrentThreadId();
     DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
 
-    bool attached = (fgTid != 0 && fgTid != myTid) ? (AttachThreadInput(fgTid, myTid, TRUE) != FALSE) : false;
+    // Attach OUR thread (idAttach = myTid) to the current foreground thread (idAttachTo = fgTid)
+    bool attached = (fgTid != 0 && fgTid != myTid)
+                    ? (AttachThreadInput(myTid, fgTid, TRUE) != FALSE)
+                    : false;
 
+    DWORD oldTimeout = 0;
+    const bool gotTimeout = (SystemParametersInfoW(SPI_GETFOREGROUNDLOCKTIMEOUT, 0, &oldTimeout, 0) != FALSE);
+    if (gotTimeout && oldTimeout != 0) {
+        SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, nullptr, 0);
+    }
+
+    LockSetForegroundWindow(LSFW_UNLOCK);
     AllowSetForegroundWindow(ASFW_ANY);
+
+    const LONG_PTR exStyle = GetWindowLongPtrW(target, GWL_EXSTYLE);
+    const HWND zOrder = (exStyle & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_TOP;
+    SetWindowPos(target, zOrder, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     BringWindowToTop(target);
-    SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     SetForegroundWindow(target);
     SetActiveWindow(target);
     SetFocus(target);
 
+    if (gotTimeout && oldTimeout != 0) {
+        SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0,
+                              reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(oldTimeout)), 0);
+    }
+
     if (attached) {
-        AttachThreadInput(fgTid, myTid, FALSE);
+        AttachThreadInput(myTid, fgTid, FALSE);
     }
 
     // Fallback: SwitchToThisWindow performs OS Alt-Tab-class foreground transfer if lock resisted
@@ -106,6 +136,7 @@ inline void ForceForegroundWindow(HWND target) {
             s_switch(target, TRUE);
         }
         SetForegroundWindow(target);
+        SetActiveWindow(target);
         SetFocus(target);
     }
 }
@@ -115,20 +146,30 @@ inline void RestoreForegroundWindow(HWND prevWnd) {
     if (!prevWnd || !IsWindow(prevWnd) || !IsWindowVisible(prevWnd) || IsIconic(prevWnd)) return;
 
     DWORD pid = 0;
-    GetWindowThreadProcessId(prevWnd, &pid);
-    if (pid == GetCurrentProcessId()) return;
+    DWORD prvTid = GetWindowThreadProcessId(prevWnd, &pid);
+    if (pid == GetCurrentProcessId()) {
+        SetForegroundWindow(prevWnd);
+        SetActiveWindow(prevWnd);
+        SetFocus(prevWnd);
+        return;
+    }
+
+    INPUT zeroMouse{};
+    zeroMouse.type       = INPUT_MOUSE;
+    zeroMouse.mi.dwFlags = MOUSEEVENTF_MOVE;
+    SendInput(1, &zeroMouse, sizeof(INPUT));
 
     HWND  curFg  = GetForegroundWindow();
     DWORD myTid  = GetCurrentThreadId();
     DWORD curTid = curFg ? GetWindowThreadProcessId(curFg, nullptr) : 0;
-    DWORD prvTid = GetWindowThreadProcessId(prevWnd, nullptr);
 
-    bool att1 = (curTid != 0 && curTid != myTid) ? (AttachThreadInput(curTid, myTid, TRUE) != FALSE) : false;
+    bool att1 = (curTid != 0 && curTid != myTid) ? (AttachThreadInput(myTid, curTid, TRUE) != FALSE) : false;
     bool att2 = (prvTid != 0 && prvTid != myTid && prvTid != curTid)
-                ? (AttachThreadInput(prvTid, myTid, TRUE) != FALSE) : false;
+                ? (AttachThreadInput(myTid, prvTid, TRUE) != FALSE) : false;
 
+    AllowSetForegroundWindow(pid);
     SetForegroundWindow(prevWnd);
 
-    if (att2) AttachThreadInput(prvTid, myTid, FALSE);
-    if (att1) AttachThreadInput(curTid, myTid, FALSE);
+    if (att2) AttachThreadInput(myTid, prvTid, FALSE);
+    if (att1) AttachThreadInput(myTid, curTid, FALSE);
 }

@@ -12,6 +12,10 @@ struct UiCallbacks {
     std::function<void()>                 onPreviewOverlay;
     std::function<void()>                 onMinimizeToTray;
     std::function<void()>                 onExitApp;
+    std::function<void(HapticCue)>        onHaptic;
+    std::function<void()>                 onClosed;
+    std::function<bool()>                 isGamepadActiveRecently;
+    std::function<bool()>                 areGamepadButtonsDown;
 };
 
 // Cyberpunk 2077 Cyberdeck Settings Terminal (Direct2D + DirectComposition + 144/240Hz VSync).
@@ -31,9 +35,11 @@ public:
     void StepAnimation();
 
     bool IsVisible() const { return m_visible && !m_closing; }
+    bool IsWindowShown() const { return m_visible; }
     HWND GetHwnd() const { return m_hwnd; }
 
     void UpdateState(const AppConfig& cfg, const ControllerStatus& status);
+    void HandleNav(OverlayNavKey key);
 
 private:
     enum class HitId : int {
@@ -75,6 +81,9 @@ private:
     void SetAnimating(bool on);
     void SyncSpringTargets(bool instant);
     void TriggerCyberPulse(float cx, float cy, const D2D1_COLOR_F& col, bool scanSweep = false);
+    void TriggerHitPulse(HitId id, const D2D1_COLOR_F& col, bool scanSweep = false);
+    HitId CurrentPadFocusId() const;
+    void EmitHaptic(HapticCue cue);
     void FinishHide();
     void Render();
 
@@ -84,6 +93,7 @@ private:
     static int IdxToLongPressMs(int idx);
 
     HWND               m_hwnd          = nullptr;
+    HWND               m_hostWnd       = nullptr;
     HINSTANCE          m_hInst         = nullptr;
     GpuSurface         m_surf;
     UINT               m_dpi           = 96;
@@ -109,6 +119,9 @@ private:
     bool               m_closing       = false;
     bool               m_animating     = false;
     bool               m_advancedPage  = false;
+    ULONGLONG          m_closeStartMs  = 0;
+    int                m_padRow        = 0;
+    int                m_padBottomCol  = 1;
 
     AnimClock          m_clock{};
     Spring             m_openSpring{};

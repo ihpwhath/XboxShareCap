@@ -31,11 +31,12 @@ int SettingsWindow::IdxToLongPressMs(int idx) {
     return kVals[std::max(0, std::min(3, idx))];
 }
 
-bool SettingsWindow::Create(HINSTANCE hInst, HWND /*ownerOrParent*/, HICON appIcon,
+bool SettingsWindow::Create(HINSTANCE hInst, HWND ownerOrParent, HICON appIcon,
                             const AppConfig& cfg, UiCallbacks callbacks) {
-    m_hInst = hInst;
-    m_cfg   = cfg;
-    m_cb    = std::move(callbacks);
+    m_hInst   = hInst;
+    m_hostWnd = ownerOrParent;
+    m_cfg     = cfg;
+    m_cb      = std::move(callbacks);
 
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
@@ -217,13 +218,17 @@ void SettingsWindow::ShowAndActivate() {
 
     Render();
     ShowWindow(m_hwnd, IsIconic(m_hwnd) ? SW_RESTORE : SW_SHOWNORMAL);
-    SetForegroundWindow(m_hwnd);
+    ForceForegroundWindow(m_hwnd);
+    if (m_hostWnd) {
+        PostMessageW(m_hostWnd, WM_APP_UI_ACTIVATE, WA_ACTIVE, 0);
+    }
     SetAnimating(true);
 }
 
 void SettingsWindow::HideToTray() {
     if (!m_hwnd || !m_visible || m_closing) return;
     m_closing           = true;
+    m_closeStartMs      = GetTickCount64();
     m_openSpring.target = 0.0f;
     SetAnimating(true);
 }
@@ -235,6 +240,7 @@ void SettingsWindow::FinishHide() {
     m_hoverId      = HitId::None;
     m_downId       = HitId::None;
     ShowWindow(m_hwnd, SW_HIDE);
+    if (m_cb.onClosed) m_cb.onClosed();
 }
 
 void SettingsWindow::UpdateState(const AppConfig& cfg, const ControllerStatus& status) {
@@ -259,6 +265,12 @@ void SettingsWindow::StepAnimation() {
     if (m_closing) {
         moving |= m_openSpring.Step(dt, 0.16f, 0.96f);
         if (m_openSpring.value <= 0.02f) {
+            m_openSpring.Snap(0.0f);
+            Render();
+            const bool padHeld = (m_cb.areGamepadButtonsDown && m_cb.areGamepadButtonsDown());
+            if (padHeld && (GetTickCount64() - m_closeStartMs < 420)) {
+                return;
+            }
             FinishHide();
             return;
         }
@@ -376,6 +388,192 @@ void SettingsWindow::OnClick(HitId id, int clickX, int clickY) {
     }
 }
 
+void SettingsWindow::EmitHaptic(HapticCue cue) {
+    if (m_cb.onHaptic) m_cb.onHaptic(cue);
+}
+
+void SettingsWindow::TriggerHitPulse(HitId id, const D2D1_COLOR_F& col, bool scanSweep) {
+    for (const auto& h : m_hits) {
+        if (h.id == id) {
+            TriggerCyberPulse((h.rc.left + h.rc.right) * 0.5f, (h.rc.top + h.rc.bottom) * 0.5f, col, scanSweep);
+            return;
+        }
+    }
+    TriggerCyberPulse(S(UI_LOGICAL_W * 0.5f), S(UI_LOGICAL_H * 0.5f), col, scanSweep);
+}
+
+SettingsWindow::HitId SettingsWindow::CurrentPadFocusId() const {
+    if (!m_advancedPage) {
+        switch (m_padRow) {
+            case 0: return HitId::RowToggleRec;
+            case 1: return HitId::RowToggleAutoStart;
+            case 2: return HitId::RowToggleNotify;
+            case 3: return HitId::RowToggleHaptics;
+            case 4: return HitId::RowOpenAdvanced;
+            default: return (m_padBottomCol == 0) ? HitId::BtnExit : HitId::BtnHideTray;
+        }
+    } else {
+        switch (m_padRow) {
+            case 0: {
+                const HitId fbIds[3] = { HitId::SegFbNone, HitId::SegFbViewMenu, HitId::SegFbGuide };
+                return fbIds[std::max(0, std::min(2, m_cfg.fallbackMode))];
+            }
+            case 1: {
+                const HitId lpIds[4] = { HitId::SegLp400, HitId::SegLp600, HitId::SegLp800, HitId::SegLp1000 };
+                return lpIds[LongPressMsToIdx(m_cfg.longPressMs)];
+            }
+            case 2: return HitId::BtnPreviewOverlay;
+            default: return (m_padBottomCol == 0) ? HitId::BtnExit : HitId::BtnHideTray;
+        }
+    }
+}
+
+void SettingsWindow::HandleNav(OverlayNavKey key) {
+    if (!m_visible || m_closing) return;
+
+    auto centerOf = [&](HitId id, int& outX, int& outY) {
+        for (const auto& h : m_hits) {
+            if (h.id == id) {
+                outX = (h.rc.left + h.rc.right) / 2;
+                outY = (h.rc.top + h.rc.bottom) / 2;
+                return;
+            }
+        }
+        outX = Si(UI_LOGICAL_W * 0.5f);
+        outY = Si(UI_LOGICAL_H * 0.5f);
+    };
+
+    const int rowCount = m_advancedPage ? 4 : 6;
+    m_padRow = std::max(0, std::min(rowCount - 1, m_padRow));
+
+    if (key == OVNAV_UP) {
+        m_padRow  = (m_padRow - 1 + rowCount) % rowCount;
+        m_hoverId = CurrentPadFocusId();
+        EmitHaptic(HapticCue::Tick);
+        TriggerHitPulse(m_hoverId, Theme::CyberCyan, false);
+        return;
+    }
+    if (key == OVNAV_DOWN) {
+        m_padRow  = (m_padRow + 1) % rowCount;
+        m_hoverId = CurrentPadFocusId();
+        EmitHaptic(HapticCue::Tick);
+        TriggerHitPulse(m_hoverId, Theme::CyberCyan, false);
+        return;
+    }
+    if (key == OVNAV_RB && !m_advancedPage) {
+        m_advancedPage = true;
+        m_padRow       = 0;
+        SyncSpringTargets(false);
+        m_hoverId = CurrentPadFocusId();
+        EmitHaptic(HapticCue::Tick);
+        TriggerCyberPulse(S(UI_LOGICAL_W * 0.5f), S(UI_LOGICAL_H * 0.5f), Theme::CyberYellow, true);
+        return;
+    }
+    if (key == OVNAV_LB && m_advancedPage) {
+        m_advancedPage = false;
+        m_padRow       = 4;
+        SyncSpringTargets(false);
+        m_hoverId = CurrentPadFocusId();
+        EmitHaptic(HapticCue::Tick);
+        TriggerCyberPulse(S(UI_LOGICAL_W * 0.5f), S(UI_LOGICAL_H * 0.5f), Theme::CyberCyan, true);
+        return;
+    }
+    if (key == OVNAV_B) {
+        EmitHaptic(HapticCue::Tick);
+        if (m_advancedPage) {
+            m_advancedPage = false;
+            m_padRow       = 4;
+            SyncSpringTargets(false);
+            m_hoverId = CurrentPadFocusId();
+            TriggerCyberPulse(S(UI_LOGICAL_W * 0.5f), S(UI_LOGICAL_H * 0.5f), Theme::CyberCyan, true);
+        } else if (m_cb.onMinimizeToTray) {
+            m_cb.onMinimizeToTray();
+        } else {
+            HideToTray();
+        }
+        return;
+    }
+
+    if (key == OVNAV_LEFT || key == OVNAV_RIGHT) {
+        const int dir = (key == OVNAV_RIGHT) ? 1 : -1;
+        if (m_padRow == rowCount - 1) {
+            m_padBottomCol = 1 - m_padBottomCol;
+            m_hoverId      = CurrentPadFocusId();
+            EmitHaptic(HapticCue::Tick);
+            TriggerHitPulse(m_hoverId, m_padBottomCol == 1 ? Theme::CyberYellow : Theme::CyberRed, false);
+            return;
+        }
+        if (m_advancedPage && m_padRow == 0) {
+            const int next = (std::max(0, std::min(2, m_cfg.fallbackMode)) + dir + 3) % 3;
+            const HitId fbIds[3] = { HitId::SegFbNone, HitId::SegFbViewMenu, HitId::SegFbGuide };
+            int cx = 0, cy = 0;
+            centerOf(fbIds[next], cx, cy);
+            EmitHaptic(HapticCue::Tick);
+            OnClick(fbIds[next], cx, cy);
+            m_hoverId = CurrentPadFocusId();
+            return;
+        }
+        if (m_advancedPage && m_padRow == 1) {
+            const int next = (LongPressMsToIdx(m_cfg.longPressMs) + dir + 4) % 4;
+            const HitId lpIds[4] = { HitId::SegLp400, HitId::SegLp600, HitId::SegLp800, HitId::SegLp1000 };
+            int cx = 0, cy = 0;
+            centerOf(lpIds[next], cx, cy);
+            EmitHaptic(HapticCue::Tick);
+            OnClick(lpIds[next], cx, cy);
+            m_hoverId = CurrentPadFocusId();
+            return;
+        }
+        if (!m_advancedPage && m_padRow == 4 && dir > 0) {
+            int cx = 0, cy = 0;
+            centerOf(HitId::RowOpenAdvanced, cx, cy);
+            EmitHaptic(HapticCue::Tick);
+            OnClick(HitId::RowOpenAdvanced, cx, cy);
+            m_padRow  = 0;
+            m_hoverId = CurrentPadFocusId();
+            return;
+        }
+        return;
+    }
+
+    if (key == OVNAV_A) {
+        if (m_advancedPage && m_padRow == 0) {
+            const int next = (std::max(0, std::min(2, m_cfg.fallbackMode)) + 1) % 3;
+            const HitId fbIds[3] = { HitId::SegFbNone, HitId::SegFbViewMenu, HitId::SegFbGuide };
+            int cx = 0, cy = 0;
+            centerOf(fbIds[next], cx, cy);
+            EmitHaptic(HapticCue::Tick);
+            OnClick(fbIds[next], cx, cy);
+            m_hoverId = CurrentPadFocusId();
+            return;
+        }
+        if (m_advancedPage && m_padRow == 1) {
+            const int next = (LongPressMsToIdx(m_cfg.longPressMs) + 1) % 4;
+            const HitId lpIds[4] = { HitId::SegLp400, HitId::SegLp600, HitId::SegLp800, HitId::SegLp1000 };
+            int cx = 0, cy = 0;
+            centerOf(lpIds[next], cx, cy);
+            EmitHaptic(HapticCue::Tick);
+            OnClick(lpIds[next], cx, cy);
+            m_hoverId = CurrentPadFocusId();
+            return;
+        }
+        HitId id = CurrentPadFocusId();
+        m_hoverId = id;
+        int cx = 0, cy = 0;
+        centerOf(id, cx, cy);
+        EmitHaptic(HapticCue::Confirm);
+        const bool enteringAdv = (!m_advancedPage && id == HitId::RowOpenAdvanced);
+        const bool leavingAdv  = (m_advancedPage && id == HitId::BtnExit);
+        OnClick(id, cx, cy);
+        if (enteringAdv) {
+            m_padRow  = 0;
+            m_hoverId = CurrentPadFocusId();
+        } else if (leavingAdv) {
+            m_padRow  = 4;
+            m_hoverId = CurrentPadFocusId();
+        }
+    }
+}
+
 LRESULT CALLBACK SettingsWindow::WndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     SettingsWindow* self = nullptr;
     if (msg == WM_NCCREATE) {
@@ -409,9 +607,24 @@ LRESULT SettingsWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (m_visible) Render();
             return 0;
 
+        case WM_INPUT:
+            if (m_hostWnd) {
+                SendMessageW(m_hostWnd, msg, wParam, lParam);
+            }
+            return DefWindowProcW(m_hwnd, msg, wParam, lParam);
+
+        case WM_INPUT_DEVICE_CHANGE:
+            if (m_hostWnd) {
+                return SendMessageW(m_hostWnd, msg, wParam, lParam);
+            }
+            break;
+
         case WM_ACTIVATE:
             if (LOWORD(wParam) != WA_INACTIVE && m_visible) {
                 Render();
+            }
+            if (m_hostWnd) {
+                PostMessageW(m_hostWnd, WM_APP_UI_ACTIVATE, LOWORD(wParam), 0);
             }
             return 0;
 
@@ -493,17 +706,17 @@ LRESULT SettingsWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_KEYDOWN:
-            if (wParam == VK_ESCAPE) {
-                if (m_advancedPage) {
-                    m_advancedPage = false;
-                    SyncSpringTargets(false);
-                    SetAnimating(true);
-                } else if (m_cb.onMinimizeToTray) {
-                    m_cb.onMinimizeToTray();
-                } else {
-                    HideToTray();
-                }
+            if (m_cb.isGamepadActiveRecently && m_cb.isGamepadActiveRecently()) {
                 return 0;
+            }
+            switch (wParam) {
+                case VK_UP:     HandleNav(OVNAV_UP);    return 0;
+                case VK_DOWN:   HandleNav(OVNAV_DOWN);  return 0;
+                case VK_LEFT:   HandleNav(OVNAV_LEFT);  return 0;
+                case VK_RIGHT:  HandleNav(OVNAV_RIGHT); return 0;
+                case VK_RETURN:
+                case VK_SPACE:  HandleNav(OVNAV_A);     return 0;
+                case VK_ESCAPE: HandleNav(OVNAV_B);     return 0;
             }
             break;
     }
@@ -743,11 +956,12 @@ void SettingsWindow::Render() {
         const bool  interact1 = (m_advancedPage && pageP > 0.75f);
 
         // Card 1: Fallback Trigger
-        const float c1Y = bodyY;
-        const float c1H = S(104.0f);
+        const float c1Y  = bodyY;
+        const float c1H  = S(104.0f);
+        const bool  c1Hov = (m_hoverId == HitId::SegFbNone || m_hoverId == HitId::SegFbViewMenu || m_hoverId == HitId::SegFbGuide);
         Gfx::DrawCyberCard(dc, m_surf, ox, c1Y, bodyW, c1H, S(14.0f),
-                           Theme::WithAlpha(Theme::SlotFill, a1),
-                           Theme::WithAlpha(Theme::CyberRed, 0.42f * a1), S(1.1f));
+                           Theme::WithAlpha(c1Hov ? Theme::SlotHover : Theme::SlotFill, a1),
+                           Theme::WithAlpha(c1Hov ? Theme::CyberCyan : Theme::CyberRed, (c1Hov ? 0.88f : 0.42f) * a1), S(1.1f));
         Gfx::DrawTextStr(dc, m_surf, L"分享键替代触发 // FALLBACK", m_fmtSection,
                          ox + S(16.0f), c1Y + S(14.0f), bodyW - S(32.0f), S(24.0f), Theme::WithAlpha(Theme::CyberCyan, a1));
 
@@ -773,11 +987,12 @@ void SettingsWindow::Render() {
         }
 
         // Card 2: Long-Press Duration
-        const float c2Y = c1Y + c1H + S(16.0f);
-        const float c2H = S(104.0f);
+        const float c2Y  = c1Y + c1H + S(16.0f);
+        const float c2H  = S(104.0f);
+        const bool  c2Hov = (m_hoverId >= HitId::SegLp400 && m_hoverId <= HitId::SegLp1000);
         Gfx::DrawCyberCard(dc, m_surf, ox, c2Y, bodyW, c2H, S(14.0f),
-                           Theme::WithAlpha(Theme::SlotFill, a1),
-                           Theme::WithAlpha(Theme::CyberRed, 0.42f * a1), S(1.1f));
+                           Theme::WithAlpha(c2Hov ? Theme::SlotHover : Theme::SlotFill, a1),
+                           Theme::WithAlpha(c2Hov ? Theme::CyberCyan : Theme::CyberRed, (c2Hov ? 0.88f : 0.42f) * a1), S(1.1f));
         Gfx::DrawTextStr(dc, m_surf, L"长按录屏时长 // HOLD DELAY", m_fmtSection,
                          ox + S(16.0f), c2Y + S(14.0f), bodyW - S(32.0f), S(24.0f), Theme::WithAlpha(Theme::CyberCyan, a1));
 

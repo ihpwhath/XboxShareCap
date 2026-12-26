@@ -102,8 +102,10 @@ void TrayManager::ShowContextMenu(bool autoStartEnabled, bool isRecording) {
 
     POINT pt{};
     GetCursorPos(&pt);
+    m_menuOpen = true;
     SetForegroundWindow(m_hwnd);
     TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, m_hwnd, nullptr);
     PostMessageW(m_hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+    m_menuOpen = false;
 }

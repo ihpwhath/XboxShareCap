@@ -41,26 +41,37 @@ void FillSlantedCell(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, fl
 
 } // namespace
 
-bool OverlayWindow::Create(HINSTANCE hInst, OverlayCallbacks cb) {
-    m_hInst = hInst;
-    m_cb    = std::move(cb);
+bool OverlayWindow::Create(HINSTANCE hInst, HWND hostWnd, HICON appIcon, OverlayCallbacks cb) {
+    m_hInst   = hInst;
+    m_hostWnd = hostWnd;
+    m_cb      = std::move(cb);
 
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
     wc.lpfnWndProc   = WndProcStatic;
     wc.hInstance     = hInst;
+    wc.hIcon         = appIcon;
+    wc.hIconSm       = appIcon;
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = OVERLAY_WND_CLASS;
     RegisterClassExW(&wc);
 
+    // WS_EX_APPWINDOW (instead of WS_EX_TOOLWINDOW) ensures Steam Big Picture Mode, Steam Input,
+    // Chromium/CEF, and DirectX/SDL games recognize this HUD as a real foreground application.
     m_hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOPMOST | WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
         OVERLAY_WND_CLASS,
         L"XboxShareCap Overlay",
         WS_POPUP,
         0, 0, 100, 100,
         nullptr, nullptr, hInst, this);
-    if (m_hwnd) m_surf.BindWindow(m_hwnd);
+    if (m_hwnd) {
+        m_surf.BindWindow(m_hwnd);
+        if (appIcon) {
+            SendMessageW(m_hwnd, WM_SETICON, ICON_BIG,   reinterpret_cast<LPARAM>(appIcon));
+            SendMessageW(m_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon));
+        }
+    }
     return m_hwnd != nullptr;
 }
 
@@ -272,6 +283,7 @@ void OverlayWindow::Hide() {
         ReleaseCapture();
     }
     m_closing           = true;
+    m_closeStartMs      = GetTickCount64();
     m_openSpring.target = 0.0f;
     SetAnimating(true);
 }
@@ -310,6 +322,12 @@ void OverlayWindow::StepAnimation() {
     if (m_closing) {
         moving |= m_openSpring.Step(dt, 0.16f, 0.96f);
         if (m_openSpring.value <= 0.02f) {
+            m_openSpring.Snap(0.0f);
+            Render();
+            const bool padHeld = (m_cb.areGamepadButtonsDown && m_cb.areGamepadButtonsDown());
+            if (padHeld && (GetTickCount64() - m_closeStartMs < 420)) {
+                return;
+            }
             FinishHide();
             return;
         }
@@ -690,10 +708,49 @@ LRESULT OverlayWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
+        case WM_INPUT:
+            if (m_hostWnd) {
+                SendMessageW(m_hostWnd, msg, wParam, lParam);
+            }
+            return DefWindowProcW(m_hwnd, msg, wParam, lParam);
+
+        case WM_INPUT_DEVICE_CHANGE:
+            if (m_hostWnd) {
+                return SendMessageW(m_hostWnd, msg, wParam, lParam);
+            }
+            break;
+
         case WM_ACTIVATE:
             if (LOWORD(wParam) == WA_INACTIVE && m_visible && !m_closing) {
-                if (GetTickCount64() - m_showTickMs > 280) {
+                HWND newWnd = reinterpret_cast<HWND>(lParam);
+                DWORD newPid = 0;
+                if (newWnd) GetWindowThreadProcessId(newWnd, &newPid);
+                if (newPid == GetCurrentProcessId() && newWnd != nullptr) {
+                    return 0;
+                }
+
+                const bool userKeySwitch =
+                    ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) ||
+                    ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                    ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+
+                bool userMouseOutside = false;
+                if ((GetTickCount64() - m_showTickMs > 320) &&
+                    (((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                     ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0))) {
+                    POINT pt{};
+                    RECT  wr{};
+                    if (GetCursorPos(&pt) && GetWindowRect(m_hwnd, &wr) && !PtInRect(&wr, pt)) {
+                        userMouseOutside = true;
+                    }
+                }
+
+                if (userKeySwitch || userMouseOutside) {
                     Hide();
+                } else if (m_hostWnd) {
+                    // Programmatic focus steal (e.g. Steam Guide-release hook or game loop):
+                    // reclaim real OS foreground in <1ms so background never hears the controller!
+                    PostMessageW(m_hostWnd, WM_APP_ENFORCE_FOCUS, 0, 0);
                 }
             }
             return 0;
@@ -819,6 +876,9 @@ LRESULT OverlayWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_KEYDOWN:
+            if (m_cb.isGamepadActiveRecently && m_cb.isGamepadActiveRecently()) {
+                return 0;
+            }
             switch (wParam) {
                 case VK_LEFT:   HandleNav(OVNAV_LEFT);  return 0;
                 case VK_RIGHT:  HandleNav(OVNAV_RIGHT); return 0;
