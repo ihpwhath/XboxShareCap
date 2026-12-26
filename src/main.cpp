@@ -45,6 +45,11 @@ bool                 g_isRecording         = false;
 ULONGLONG            g_recStartMs          = 0;
 std::wstring         g_lastSavedRecDur;
 
+// Controller connection edge tracker for Dynamic Island "手柄已连接" notification
+bool                 g_connInitialized     = false;
+bool                 g_wasConnected        = false;
+ULONGLONG            g_lastConnToastMs     = 0;
+
 AppConfig            g_cfg{};
 InputManager         g_input;
 TrayManager          g_tray;
@@ -455,6 +460,25 @@ void UpdateTimersForCurrentState() {
 
 void RefreshUiAndTray() {
     ControllerStatus st = g_input.QueryStatus(g_watchdogActive);
+
+    if (!g_connInitialized) {
+        g_connInitialized = true;
+        g_wasConnected    = st.connected;
+    } else if (!g_wasConnected && st.connected) {
+        const ULONGLONG now = GetTickCount64();
+        if (now - g_lastConnToastMs > 2000) {
+            g_lastConnToastMs = now;
+            if (g_cfg.showNotifications) {
+                std::wstring label = st.viaBluetooth    ? L"Xbox 手柄已连接 · 蓝牙"
+                                   : st.viaUsbOrAdapter ? L"Xbox 手柄已连接 · USB"
+                                                        : L"Xbox 手柄已连接";
+                g_toast.ShowBanner(IslandIcon::Gamepad, label, 2800);
+            }
+            PlayHapticIfEnabled(HapticCue::DoublePulse);
+        }
+    }
+    g_wasConnected = st.connected;
+
     g_ui.UpdateState(g_cfg, st);
     std::wstring tip = st.connected ? (L"已连接：" + st.deviceHint) : L"等待手柄连接";
     if (g_isRecording) tip += L" · 正在录屏";
@@ -653,14 +677,17 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_INPUT_DEVICE_CHANGE:
             g_input.HandleDeviceChange(wParam, reinterpret_cast<HANDLE>(lParam));
+            SetTimer(hwnd, TIMER_CONN_DEBOUNCE, 550, nullptr);
             return 0;
 
         case WM_DEVICECHANGE:
             if (wParam == DBT_DEVICEARRIVAL ||
                 wParam == DBT_DEVICEREMOVECOMPLETE ||
                 wParam == DBT_DEVNODES_CHANGED) {
+                SystemVolumeControl::Invalidate();
                 RefreshUiAndTray();
                 g_commander.RefreshIfOnDrives();
+                SetTimer(hwnd, TIMER_CONN_DEBOUNCE, 550, nullptr);
             }
             return TRUE;
 
@@ -682,12 +709,14 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 g_guideHeld = false;
                 KillTimer(hwnd, TIMER_LONG_PRESS);
                 KillTimer(hwnd, TIMER_SHOT_SAVED);
+                KillTimer(hwnd, TIMER_CONN_DEBOUNCE);
                 UpdateTimersForCurrentState();
                 return TRUE;
             }
             if (wParam == PBT_APMRESUMEAUTOMATIC ||
                 wParam == PBT_APMRESUMESUSPEND ||
                 wParam == PBT_APMRESUMECRITICAL) {
+                SystemVolumeControl::Invalidate();
                 ScheduleResumeRecovery();
                 return TRUE;
             }
@@ -759,6 +788,11 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     if (g_cfg.showNotifications) {
                         g_toast.ShowBanner(IslandIcon::Check, L"已保存截图", 1500);
                     }
+                    return 0;
+
+                case TIMER_CONN_DEBOUNCE:
+                    KillTimer(hwnd, TIMER_CONN_DEBOUNCE);
+                    RefreshUiAndTray();
                     return 0;
 
                 case TIMER_LONG_PRESS:
@@ -1081,6 +1115,7 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
     DestroyWindow(g_hHostWnd);
     g_hHostWnd = nullptr;
 
+    SystemVolumeControl::Invalidate();
     GpuEngine::Instance().Shutdown();
     CoUninitialize();
     ReleaseMutex(hWorkerMutex);

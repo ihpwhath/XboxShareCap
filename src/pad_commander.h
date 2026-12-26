@@ -8,6 +8,7 @@
 #include <functional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct PadCommanderCallbacks {
@@ -18,8 +19,10 @@ struct PadCommanderCallbacks {
     std::function<void()>                                                                        onClosed;
 };
 
-// Native C++20 GPU port of PadCommander (https://github.com/geekrhapsody/padcommander, MIT License).
-// Dual-pane gamepad-first file manager rendered with Direct2D + DirectComposition locked to native VSync.
+// Native C++20 GPU Cyberpunk 2077 port of PadCommander (MIT License).
+// Features merged Start Menu & Desktop virtual shortcuts, real GPU-cached Windows Shell
+// .lnk/.exe/.url icons (SHGetFileInfoW -> ID2D1Bitmap), 144/240Hz inertial scrolling,
+// horizontal push/pop directory slides, natural sorting, and kinetic shockwave FX.
 class PadCommanderWindow {
 public:
     PadCommanderWindow() = default;
@@ -31,8 +34,8 @@ public:
     void SetInitialPaths(const std::wstring& leftDir, const std::wstring& rightDir);
 
     void Show();
-    void Hide();          // Smooth iOS spring dismiss
-    void HideImmediate(); // Instant hide (before game launch / suspend / exit)
+    void Hide();
+    void HideImmediate();
     void StepAnimation();
     void RefreshIfOnDrives();
 
@@ -46,21 +49,22 @@ public:
 private:
     enum class EntryKind : int {
         Drive      = 0,
-        Folder     = 1,
-        Executable = 2,
-        File       = 3,
+        StartMenu  = 1,
+        Folder     = 2,
+        Executable = 3, // .lnk, .exe, .url, .bat, .cmd (renders real Windows Shell icon!)
+        File       = 4,
     };
 
     struct Entry {
         EntryKind    kind         = EntryKind::File;
-        std::wstring name;
-        std::wstring fullPath;
+        std::wstring name;     // Clean display label (.lnk/.url suffix stripped)
+        std::wstring fullPath; // Real filesystem path (or ::STARTMENU:: / ::DESKTOP::)
         std::wstring meta;
         float        usedFraction = -1.0f;
     };
 
     struct Pane {
-        std::wstring           path; // empty == "此电脑"
+        std::wstring           path; // empty == "此电脑", "::STARTMENU::", "::DESKTOP::", or real dir
         std::vector<Entry>     entries;
         std::set<std::wstring> marked;
         int                    selected  = 0;
@@ -94,13 +98,20 @@ private:
     void PositionOnActiveMonitor();
     void EnsureFonts();
     void ReleaseFonts();
+    void ClearShellIconCache();
+    ID2D1Bitmap* GetShellIconBitmap(const std::wstring& fullPath);
+
     void SetAnimating(bool on);
     void FinishHide();
     void SyncPaneSprings(bool snap);
+    void TriggerCyberPulse(float cx, float cy, const D2D1_COLOR_F& col, bool scanSweep = false);
+    void TriggerActiveRowPulse();
     void NotifyPathsChanged();
     void EmitHaptic(HapticCue cue);
 
     void LoadPaneRoot(Pane& pane, const std::wstring& selectPath = L"");
+    void LoadPaneMerged(Pane& pane, const std::wstring& virtualTag,
+                        const std::vector<std::wstring>& dirs, const std::wstring& selectName = L"");
     void LoadPaneDir(Pane& pane, const std::wstring& dirPath, const std::wstring& selectName = L"");
     void EnsureVisible(Pane& pane);
 
@@ -123,11 +134,16 @@ private:
     float                 m_fontScale   = 0.0f;
 
     IDWriteTextFormat*    m_fmtTitle    = nullptr;
+    IDWriteTextFormat*    m_fmtMicro    = nullptr;
     IDWriteTextFormat*    m_fmtPath     = nullptr;
     IDWriteTextFormat*    m_fmtRow      = nullptr;
     IDWriteTextFormat*    m_fmtMeta     = nullptr;
     IDWriteTextFormat*    m_fmtBadge    = nullptr;
     IDWriteTextFormat*    m_fmtMenu     = nullptr;
+
+    // Lazy GPU Shell Icon Cache for real .lnk / .exe / .url icons (zero stutter, <2MB VRAM cap)
+    std::unordered_map<std::wstring, ID2D1Bitmap*> m_iconCache;
+    uint32_t              m_iconCacheGen = 0;
 
     bool                  m_visible     = false;
     bool                  m_closing     = false;
@@ -144,6 +160,11 @@ private:
     Spring                m_paneSlide[2]{};
     Spring                m_menuSpring{};
     Spring                m_menuSelSpring{};
+    Spring                m_scanSpring{};
+    Spring                m_fxSpring{};
+    float                 m_fxX         = 0.0f;
+    float                 m_fxY         = 0.0f;
+    D2D1_COLOR_F          m_fxCol       = Theme::CyberYellow;
 
     Pane                  m_panes[2]{};
     int                   m_activePane  = 0;

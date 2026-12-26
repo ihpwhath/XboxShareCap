@@ -427,6 +427,10 @@ void GpuSurface::Release() {
     if (m_dc) m_dc->SetTarget(nullptr);
     SafeRelease(m_iconBmp);
     m_iconPx = 0;
+    SafeRelease(m_panelGeo);
+    m_pgW = m_pgH = 0;
+    SafeRelease(m_scanBrush);
+    SafeRelease(m_scanBmp);
     SafeRelease(m_brush);
     SafeRelease(m_targetBmp);
     SafeRelease(m_dc);
@@ -471,6 +475,104 @@ ID2D1SolidColorBrush* GpuSurface::Brush(const D2D1_COLOR_F& col) {
     return m_brush;
 }
 
+ID2D1BitmapBrush* GpuSurface::ScanlineBrush() {
+    if (m_scanBrush) return m_scanBrush;
+    if (!m_dc) return nullptr;
+
+    // 1x4 BGRA premultiplied repeating holographic scanline tile (1 GPU draw call for whole panel!)
+    static const uint32_t kTile[4] = {
+        0x16000000u, // dark scanline row (subtle ~8.6% alpha)
+        0x00000000u,
+        0x00000000u,
+        0x00000000u,
+    };
+    D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (SUCCEEDED(m_dc->CreateBitmap(D2D1::SizeU(1, 4), kTile, 4, &bp, &m_scanBmp)) && m_scanBmp) {
+        D2D1_BITMAP_BRUSH_PROPERTIES bbp = D2D1::BitmapBrushProperties(
+            D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        m_dc->CreateBitmapBrush(m_scanBmp, &bbp, nullptr, &m_scanBrush);
+    }
+    return m_scanBrush;
+}
+
+ID2D1PathGeometry* GpuSurface::GetPanelGeo(float x, float y, float w, float h, float cut) {
+    if (m_panelGeo &&
+        std::fabs(m_pgX - x) < 0.25f && std::fabs(m_pgY - y) < 0.25f &&
+        std::fabs(m_pgW - w) < 0.25f && std::fabs(m_pgH - h) < 0.25f &&
+        std::fabs(m_pgCut - cut) < 0.25f) {
+        return m_panelGeo;
+    }
+    SafeRelease(m_panelGeo);
+    m_panelGeo = Gfx::CreateChamferGeo(x, y, w, h, 0.0f, cut, 0.0f, cut);
+    m_pgX = x; m_pgY = y; m_pgW = w; m_pgH = h; m_pgCut = cut;
+    return m_panelGeo;
+}
+
+ID2D1Bitmap* GpuSurface::CreateBitmapFromHIcon(HICON hIcon) {
+    if (!m_dc || !hIcon) return nullptr;
+
+    ID2D1Bitmap* outBmp = nullptr;
+    ICONINFO ii{};
+    if (!GetIconInfo(hIcon, &ii)) return nullptr;
+
+    BITMAP bm{};
+    if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm) > 0 && bm.bmWidth > 0 && bm.bmHeight > 0) {
+        const int iw = bm.bmWidth;
+        const int ih = bm.bmHeight;
+        const size_t bytes = static_cast<size_t>(iw) * static_cast<size_t>(ih) * 4u;
+
+        // Reusable thread-local scratch buffers — zero heap churn during icon decoding
+        thread_local std::vector<BYTE> px;
+        thread_local std::vector<BYTE> maskPx;
+        px.resize(bytes);
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth       = iw;
+        bmi.bmiHeader.biHeight      = -ih;
+        bmi.bmiHeader.biPlanes      = 1;
+        bmi.bmiHeader.biBitCount    = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        HDC hdc = GetDC(nullptr);
+        if (GetDIBits(hdc, ii.hbmColor, 0, static_cast<UINT>(ih), px.data(), &bmi, DIB_RGB_COLORS)) {
+            bool hasAlpha = false;
+            for (size_t i = 3; i < bytes; i += 4) {
+                if (px[i] != 0) { hasAlpha = true; break; }
+            }
+            if (!hasAlpha && ii.hbmMask) {
+                maskPx.resize(bytes);
+                if (GetDIBits(hdc, ii.hbmMask, 0, static_cast<UINT>(ih), maskPx.data(), &bmi, DIB_RGB_COLORS)) {
+                    for (size_t i = 0; i < bytes; i += 4) {
+                        px[i + 3] = (maskPx[i] == 0) ? 255 : 0;
+                    }
+                }
+            }
+            for (size_t i = 0; i < bytes; i += 4) {
+                const unsigned a = px[i + 3];
+                if (a == 255u) continue;
+                if (a == 0u) {
+                    px[i + 0] = px[i + 1] = px[i + 2] = 0;
+                } else {
+                    px[i + 0] = static_cast<BYTE>((px[i + 0] * a + 127u) / 255u);
+                    px[i + 1] = static_cast<BYTE>((px[i + 1] * a + 127u) / 255u);
+                    px[i + 2] = static_cast<BYTE>((px[i + 2] * a + 127u) / 255u);
+                }
+            }
+            D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            m_dc->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(iw), static_cast<UINT32>(ih)),
+                               px.data(), static_cast<UINT32>(iw * 4), &bp, &outBmp);
+        }
+        ReleaseDC(nullptr, hdc);
+    }
+
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask)  DeleteObject(ii.hbmMask);
+    return outBmp;
+}
+
 ID2D1Bitmap* GpuSurface::GetAppIcon(HINSTANCE hInst, int pxSize) {
     if (!m_dc) return nullptr;
     pxSize = std::max(16, pxSize);
@@ -478,64 +580,17 @@ ID2D1Bitmap* GpuSurface::GetAppIcon(HINSTANCE hInst, int pxSize) {
 
     SafeRelease(m_iconBmp);
     m_iconPx = pxSize;
-
     HICON hIcon = static_cast<HICON>(LoadImageW(
         hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, pxSize, pxSize, LR_DEFAULTCOLOR));
-    if (!hIcon) return nullptr;
-
-    ICONINFO ii{};
-    if (GetIconInfo(hIcon, &ii)) {
-        BITMAP bm{};
-        if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm) > 0 && bm.bmWidth > 0 && bm.bmHeight > 0) {
-            const int iw = bm.bmWidth;
-            const int ih = bm.bmHeight;
-            std::vector<BYTE> px(static_cast<size_t>(iw) * static_cast<size_t>(ih) * 4u, 0);
-
-            BITMAPINFO bmi{};
-            bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
-            bmi.bmiHeader.biWidth       = iw;
-            bmi.bmiHeader.biHeight      = -ih;
-            bmi.bmiHeader.biPlanes      = 1;
-            bmi.bmiHeader.biBitCount    = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-
-            HDC hdc = GetDC(nullptr);
-            if (GetDIBits(hdc, ii.hbmColor, 0, static_cast<UINT>(ih), px.data(), &bmi, DIB_RGB_COLORS)) {
-                bool hasAlpha = false;
-                for (size_t i = 3; i < px.size(); i += 4) {
-                    if (px[i] != 0) { hasAlpha = true; break; }
-                }
-                if (!hasAlpha && ii.hbmMask) {
-                    std::vector<BYTE> maskPx(px.size(), 0);
-                    if (GetDIBits(hdc, ii.hbmMask, 0, static_cast<UINT>(ih), maskPx.data(), &bmi, DIB_RGB_COLORS)) {
-                        for (size_t i = 0; i < px.size(); i += 4) {
-                            px[i + 3] = (maskPx[i] == 0) ? 255 : 0;
-                        }
-                    }
-                }
-                // Premultiply RGB by Alpha for Direct2D
-                for (size_t i = 0; i < px.size(); i += 4) {
-                    const unsigned a = px[i + 3];
-                    px[i + 0] = static_cast<BYTE>((px[i + 0] * a + 127u) / 255u);
-                    px[i + 1] = static_cast<BYTE>((px[i + 1] * a + 127u) / 255u);
-                    px[i + 2] = static_cast<BYTE>((px[i + 2] * a + 127u) / 255u);
-                }
-                D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
-                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-                m_dc->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(iw), static_cast<UINT32>(ih)),
-                                   px.data(), static_cast<UINT32>(iw * 4), &bp, &m_iconBmp);
-            }
-            ReleaseDC(nullptr, hdc);
-        }
-        if (ii.hbmColor) DeleteObject(ii.hbmColor);
-        if (ii.hbmMask)  DeleteObject(ii.hbmMask);
+    if (hIcon) {
+        m_iconBmp = CreateBitmapFromHIcon(hIcon);
+        DestroyIcon(hIcon);
     }
-    DestroyIcon(hIcon);
     return m_iconBmp;
 }
 
 // ============================================================================
-// Gfx Primitives — Obsidian Glass, Specular Rim, iOS UISwitch, SF-Symbols Icons
+// Cyberpunk 2077 Kiroshi HUD Primitives (45° Chamfered Polygons & Scanlines)
 // ============================================================================
 namespace Gfx {
 
@@ -550,19 +605,82 @@ void DrawRR(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, fl
     dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), cr, cr), s.Brush(col), strokeW);
 }
 
-void FillVertGradRR(ID2D1DeviceContext* dc, float x, float y, float w, float h, float r,
-                    const D2D1_COLOR_F& cTop, const D2D1_COLOR_F& cBot) {
+ID2D1PathGeometry* CreateChamferGeo(float x, float y, float w, float h, float tl, float tr, float br, float bl) {
+    auto* fac = GpuEngine::Instance().D2DFactory();
+    if (!fac || w <= 0.5f || h <= 0.5f) return nullptr;
+    const float maxC = std::min(w, h) * 0.48f;
+    tl = std::max(0.0f, std::min(tl, maxC));
+    tr = std::max(0.0f, std::min(tr, maxC));
+    br = std::max(0.0f, std::min(br, maxC));
+    bl = std::max(0.0f, std::min(bl, maxC));
+
+    ID2D1PathGeometry* geo = nullptr;
+    if (FAILED(fac->CreatePathGeometry(&geo)) || !geo) return nullptr;
+    ID2D1GeometrySink* sink = nullptr;
+    if (SUCCEEDED(geo->Open(&sink)) && sink) {
+        sink->BeginFigure(D2D1::Point2F(x + tl, y), D2D1_FIGURE_BEGIN_FILLED);
+        sink->AddLine(D2D1::Point2F(x + w - tr, y));
+        if (tr > 0.1f) sink->AddLine(D2D1::Point2F(x + w, y + tr));
+        sink->AddLine(D2D1::Point2F(x + w, y + h - br));
+        if (br > 0.1f) sink->AddLine(D2D1::Point2F(x + w - br, y + h));
+        sink->AddLine(D2D1::Point2F(x + bl, y + h));
+        if (bl > 0.1f) sink->AddLine(D2D1::Point2F(x, y + h - bl));
+        sink->AddLine(D2D1::Point2F(x, y + tl));
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink->Close();
+        sink->Release();
+    } else {
+        geo->Release();
+        return nullptr;
+    }
+    return geo;
+}
+
+void FillChamfer(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h,
+                 float tl, float tr, float br, float bl, const D2D1_COLOR_F& col) {
+    if (auto* geo = CreateChamferGeo(x, y, w, h, tl, tr, br, bl)) {
+        dc->FillGeometry(geo, s.Brush(col));
+        geo->Release();
+    }
+}
+
+void DrawChamfer(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h,
+                 float tl, float tr, float br, float bl, const D2D1_COLOR_F& col, float strokeW) {
+    if (auto* geo = CreateChamferGeo(x, y, w, h, tl, tr, br, bl)) {
+        dc->DrawGeometry(geo, s.Brush(col), strokeW);
+        geo->Release();
+    }
+}
+
+void FillVertGradChamfer(ID2D1DeviceContext* dc, float x, float y, float w, float h,
+                         float tl, float tr, float br, float bl,
+                         const D2D1_COLOR_F& cTop, const D2D1_COLOR_F& cBot) {
+    auto* geo = CreateChamferGeo(x, y, w, h, tl, tr, br, bl);
+    if (!geo) return;
     D2D1_GRADIENT_STOP stops[2] = { { 0.0f, cTop }, { 1.0f, cBot } };
     ID2D1GradientStopCollection* sc = nullptr;
-    if (FAILED(dc->CreateGradientStopCollection(stops, 2, &sc)) || !sc) return;
-    ID2D1LinearGradientBrush* br = nullptr;
-    if (SUCCEEDED(dc->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(x, y), D2D1::Point2F(x, y + h)), sc, &br)) && br) {
-        float cr = std::min(r, std::min(w, h) * 0.5f);
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), cr, cr), br);
-        br->Release();
+    if (SUCCEEDED(dc->CreateGradientStopCollection(stops, 2, &sc)) && sc) {
+        ID2D1LinearGradientBrush* brsh = nullptr;
+        if (SUCCEEDED(dc->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(x, y), D2D1::Point2F(x, y + h)), sc, &brsh)) && brsh) {
+            dc->FillGeometry(geo, brsh);
+            brsh->Release();
+        }
+        sc->Release();
     }
-    sc->Release();
+    geo->Release();
+}
+
+void DrawHazardStripes(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h,
+                       float stripeW, float gapW, const D2D1_COLOR_F& col) {
+    if (w <= 1.0f || h <= 1.0f) return;
+    dc->PushAxisAlignedClip(D2D1::RectF(x, y, x + w, y + h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    auto* br = s.Brush(col);
+    const float step = std::max(2.0f, stripeW + gapW);
+    for (float sx = x - h; sx < x + w + h; sx += step) {
+        dc->DrawLine(D2D1::Point2F(sx, y + h), D2D1::Point2F(sx + h, y), br, stripeW);
+    }
+    dc->PopAxisAlignedClip();
 }
 
 void DrawTextStr(ID2D1DeviceContext* dc, GpuSurface& s, const std::wstring& txt, IDWriteTextFormat* fmt,
@@ -572,88 +690,181 @@ void DrawTextStr(ID2D1DeviceContext* dc, GpuSurface& s, const std::wstring& txt,
                  D2D1::RectF(x, y, x + w, y + h), s.Brush(col), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
-void DrawGlassPanel(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h, float r,
-                    float scale, bool dangerRim) {
-    // 1. Soft GPU feathered drop shadow (5 ultra-fast hardware passes)
-    for (int i = 5; i >= 1; --i) {
-        float sp = static_cast<float>(i) * 3.8f * scale;
-        float yo = static_cast<float>(i) * 2.2f * scale;
-        float al = (0.045f + (6 - i) * 0.032f);
-        FillRR(dc, s, x - sp * 0.45f, y - sp * 0.15f + yo, w + sp * 0.9f, h + sp * 0.72f,
-               r + sp * 0.32f, Theme::Rgba(0, 0, 0, al));
+void DrawCyberPanel(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h,
+                    float cut, float scale, float alpha,
+                    const D2D1_COLOR_F& primaryAccent,
+                    const D2D1_COLOR_F& secondaryAccent,
+                    const wchar_t* tabTag,
+                    IDWriteTextFormat* tabFmt,
+                    bool dangerHazard,
+                    float scanProgress) {
+    // 1. Chamfered ambient drop shadow + subtle neon edge bloom
+    for (int i = 3; i >= 1; --i) {
+        float sp = static_cast<float>(i) * 4.0f * scale;
+        float yo = static_cast<float>(i) * 1.8f * scale;
+        FillChamfer(dc, s, x - sp * 0.45f, y - sp * 0.25f + yo, w + sp * 0.9f, h + sp * 0.75f,
+                    0.0f, cut + sp * 0.4f, 0.0f, cut + sp * 0.4f,
+                    Theme::Rgba(0, 0, 0, (0.09f + (4 - i) * 0.055f) * alpha));
     }
 
-    // 2. Vertical Obsidian Glass surface gradient
-    FillVertGradRR(dc, x, y, w, h, r, Theme::ObsidianTop, Theme::ObsidianBot);
+    // 2. Cached chamfered chassis geometry (zero per-frame geometry alloc!)
+    ID2D1PathGeometry* panelGeo = s.GetPanelGeo(x, y, w, h, cut);
+    if (!panelGeo) return;
 
-    // 3. Subtle radial top-center studio dome light (machined dark glass depth)
+    // 3. Deep Night City Crimson-Obsidian vertical gradient fill
     {
         D2D1_GRADIENT_STOP stops[2] = {
-            { 0.0f, Theme::Rgba(255, 255, 255, 0.055f) },
-            { 1.0f, Theme::Rgba(255, 255, 255, 0.000f) }
+            { 0.0f, Theme::WithAlpha(Theme::CyberBgTop, Theme::CyberBgTop.a * alpha) },
+            { 1.0f, Theme::WithAlpha(Theme::CyberBgBot, Theme::CyberBgBot.a * alpha) }
         };
         ID2D1GradientStopCollection* sc = nullptr;
         if (SUCCEEDED(dc->CreateGradientStopCollection(stops, 2, &sc)) && sc) {
-            ID2D1RadialGradientBrush* rb = nullptr;
-            if (SUCCEEDED(dc->CreateRadialGradientBrush(
-                    D2D1::RadialGradientBrushProperties(
-                        D2D1::Point2F(x + w * 0.5f, y - h * 0.15f),
-                        D2D1::Point2F(0, 0), w * 0.52f, h * 0.65f),
-                    sc, &rb)) && rb) {
-                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), r, r), rb);
-                rb->Release();
-            }
-            sc->Release();
-        }
-    }
-
-    // 4. Crisp outer grounding shadow hairline (anchors panel over bright game scenes)
-    DrawRR(dc, s, x, y, w, h, r, dangerRim ? Theme::WithAlpha(Theme::Crimson, 0.85f) : Theme::PanelShadow, 1.1f * scale);
-
-    // 5. Optical top-to-bottom specular glass inner rim
-    if (!dangerRim) {
-        D2D1_GRADIENT_STOP stops[2] = { { 0.0f, Theme::PanelRimTop }, { 1.0f, Theme::PanelRimBot } };
-        ID2D1GradientStopCollection* sc = nullptr;
-        if (SUCCEEDED(dc->CreateGradientStopCollection(stops, 2, &sc)) && sc) {
-            ID2D1LinearGradientBrush* rimBr = nullptr;
+            ID2D1LinearGradientBrush* lb = nullptr;
             if (SUCCEEDED(dc->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(x, y), D2D1::Point2F(x, y + h * 0.65f)),
-                    sc, &rimBr)) && rimBr) {
-                float inset = 1.0f * scale;
-                dc->DrawRoundedRectangle(
-                    D2D1::RoundedRect(D2D1::RectF(x + inset, y + inset, x + w - inset, y + h - inset),
-                                      r - inset, r - inset),
-                    rimBr, 1.0f * scale);
-                rimBr->Release();
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(x, y), D2D1::Point2F(x, y + h)), sc, &lb)) && lb) {
+                dc->FillGeometry(panelGeo, lb);
+                lb->Release();
             }
             sc->Release();
         }
     }
+
+    // 4. Subtle dual-neon Night City radial corner bleed (top-left primary + bottom-right secondary)
+    {
+        auto drawCornerBleed = [&](float bx, float by, float rx, float ry, const D2D1_COLOR_F& col, float a) {
+            D2D1_GRADIENT_STOP st[2] = { { 0.0f, Theme::WithAlpha(col, a * alpha) }, { 1.0f, Theme::WithAlpha(col, 0.0f) } };
+            ID2D1GradientStopCollection* sc = nullptr;
+            if (SUCCEEDED(dc->CreateGradientStopCollection(st, 2, &sc)) && sc) {
+                ID2D1RadialGradientBrush* rb = nullptr;
+                if (SUCCEEDED(dc->CreateRadialGradientBrush(
+                        D2D1::RadialGradientBrushProperties(D2D1::Point2F(bx, by), D2D1::Point2F(0, 0), rx, ry),
+                        sc, &rb)) && rb) {
+                    dc->FillGeometry(panelGeo, rb);
+                    rb->Release();
+                }
+                sc->Release();
+            }
+        };
+        drawCornerBleed(x + w * 0.14f, y + h * 0.08f, w * 0.48f, h * 0.58f, primaryAccent,   0.095f);
+        drawCornerBleed(x + w * 0.90f, y + h * 0.92f, w * 0.42f, h * 0.52f, secondaryAccent, 0.065f);
+    }
+
+    // 5. ONE-DRAW-CALL GPU Tiled Holographic Scanlines clipped cleanly to panel silhouette!
+    if (auto* scanBr = s.ScanlineBrush()) {
+        scanBr->SetOpacity(alpha);
+        dc->FillGeometry(panelGeo, scanBr);
+    }
+
+    // 6. Optional danger industrial caution stripes tucked into top-right chamfered strip
+    if (dangerHazard) {
+        DrawHazardStripes(dc, s, x + w - 118.0f * scale, y + 2.0f * scale,
+                          114.0f * scale, 12.0f * scale, 4.0f * scale, 6.0f * scale,
+                          Theme::WithAlpha(Theme::CyberRed, 0.42f * alpha));
+    }
+
+    // 7. 144Hz Holographic Open Scan-Sweep Beam (zips smoothly top->bottom on window open!)
+    if (scanProgress > 0.01f && scanProgress < 0.99f) {
+        const float beamY = y + h * scanProgress;
+        const float beamH = 26.0f * scale;
+        const float beamA = std::sin(scanProgress * kPi) * 0.28f * alpha;
+        D2D1_GRADIENT_STOP st[3] = {
+            { 0.0f, Theme::WithAlpha(secondaryAccent, 0.0f) },
+            { 0.5f, Theme::WithAlpha(secondaryAccent, beamA) },
+            { 1.0f, Theme::WithAlpha(secondaryAccent, 0.0f) }
+        };
+        ID2D1GradientStopCollection* sc = nullptr;
+        if (SUCCEEDED(dc->CreateGradientStopCollection(st, 3, &sc)) && sc) {
+            ID2D1LinearGradientBrush* lb = nullptr;
+            if (SUCCEEDED(dc->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(x, beamY - beamH), D2D1::Point2F(x, beamY + beamH)),
+                    sc, &lb)) && lb) {
+                dc->FillGeometry(panelGeo, lb);
+                lb->Release();
+            }
+            sc->Release();
+        }
+    }
+
+    // 8. Crisp CP2077 Outer Chamfer Wireframe + Subtle Inner Bevel Line
+    dc->DrawGeometry(panelGeo, s.Brush(Theme::WithAlpha(primaryAccent, 0.72f * alpha)), 1.35f * scale);
+
+    // 9. Thick Glowing Top-Left Primary Rail & Bottom-Right Secondary Energy Rail
+    const float railT = 2.8f * scale;
+    dc->FillRectangle(D2D1::RectF(x, y, x + 74.0f * scale, y + railT), s.Brush(Theme::WithAlpha(primaryAccent, alpha)));
+    dc->FillRectangle(D2D1::RectF(x, y, x + railT, y + 32.0f * scale), s.Brush(Theme::WithAlpha(primaryAccent, alpha)));
+
+    dc->FillRectangle(D2D1::RectF(x + w - 52.0f * scale, y + h - railT, x + w, y + h),
+                      s.Brush(Theme::WithAlpha(secondaryAccent, alpha)));
+    dc->FillRectangle(D2D1::RectF(x + w - railT, y + h - 26.0f * scale, x + w, y + h),
+                      s.Brush(Theme::WithAlpha(secondaryAccent, alpha)));
+
+    // Diagonal highlight ticks along the 45-degree bevel cuts
+    dc->DrawLine(D2D1::Point2F(x + w - cut, y), D2D1::Point2F(x + w, y + cut),
+                 s.Brush(Theme::WithAlpha(secondaryAccent, 0.90f * alpha)), 2.0f * scale);
+    dc->DrawLine(D2D1::Point2F(x, y + h - cut), D2D1::Point2F(x + cut, y + h),
+                 s.Brush(Theme::WithAlpha(primaryAccent, 0.95f * alpha)), 2.0f * scale);
+
+    // 10. Floating Kiroshi Targeting L-Brackets outside the chassis corners
+    const float off = 6.0f * scale;
+    const float tk  = 11.0f * scale;
+    auto* cyBr = s.Brush(Theme::WithAlpha(secondaryAccent, 0.85f * alpha));
+    dc->DrawLine(D2D1::Point2F(x - off, y - off), D2D1::Point2F(x - off + tk, y - off), cyBr, 1.6f * scale);
+    dc->DrawLine(D2D1::Point2F(x - off, y - off), D2D1::Point2F(x - off, y - off + tk), cyBr, 1.6f * scale);
+    auto* rdBr = s.Brush(Theme::WithAlpha(primaryAccent, 0.85f * alpha));
+    dc->DrawLine(D2D1::Point2F(x + w + off, y + h + off), D2D1::Point2F(x + w + off - tk, y + h + off), rdBr, 1.6f * scale);
+    dc->DrawLine(D2D1::Point2F(x + w + off, y + h + off), D2D1::Point2F(x + w + off, y + h + off - tk), rdBr, 1.6f * scale);
+
+    // 11. Stepped Top Telemetry Tab (e.g. "KIROSHI // HUD", "CYBERDECK // OS.6")
+    if (tabTag && tabFmt) {
+        const float tabX = x + 92.0f * scale;
+        const float tabW = 136.0f * scale;
+        const float tabH = 15.0f * scale;
+        const float tabY = y - tabH + 1.0f * scale;
+        FillChamfer(dc, s, tabX, tabY, tabW, tabH, 7.0f * scale, 7.0f * scale, 0.0f, 0.0f,
+                    Theme::WithAlpha(Theme::CyberBgTop, 0.98f * alpha));
+        DrawChamfer(dc, s, tabX, tabY, tabW, tabH, 7.0f * scale, 7.0f * scale, 0.0f, 0.0f,
+                    Theme::WithAlpha(primaryAccent, 0.78f * alpha), 1.1f * scale);
+        // Clean out bottom seam line so tab merges seamlessly into chassis
+        dc->FillRectangle(D2D1::RectF(tabX + 2.0f * scale, y - 1.0f * scale, tabX + tabW - 2.0f * scale, y + 2.5f * scale),
+                          s.Brush(Theme::WithAlpha(Theme::CyberBgTop, alpha)));
+        DrawTextStr(dc, s, tabTag, tabFmt, tabX, tabY, tabW, tabH, Theme::WithAlpha(secondaryAccent, alpha));
+    }
 }
 
-void DrawGlassCard(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h, float r,
-                   const D2D1_COLOR_F& borderCol, float borderW) {
-    FillVertGradRR(dc, x, y, w, h, r, Theme::Rgba(255, 255, 255, 0.055f), Theme::Rgba(255, 255, 255, 0.032f));
-    DrawRR(dc, s, x, y, w, h, r, borderCol, borderW);
-    dc->DrawLine(D2D1::Point2F(x + r, y + 0.8f), D2D1::Point2F(x + w - r, y + 0.8f),
-                 s.Brush(Theme::CardRimTop), 0.9f);
+void DrawCyberCard(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h,
+                   float cut, const D2D1_COLOR_F& fillCol, const D2D1_COLOR_F& borderCol, float borderW) {
+    FillChamfer(dc, s, x, y, w, h, 0.0f, cut, 0.0f, cut, fillCol);
+    DrawChamfer(dc, s, x, y, w, h, 0.0f, cut, 0.0f, cut, borderCol, borderW);
 }
 
-void DrawIosSwitch(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h,
-                   float t, float velocity, bool pressed) {
-    const float tc = std::max(0.0f, std::min(1.0f, t));
-    FillRR(dc, s, x, y, w, h, h * 0.5f, Theme::Lerp(Theme::SwitchOff, Theme::Emerald, tc));
+void DrawCyberSwitch(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h,
+                     float t, float velocity, bool pressed, float alpha) {
+    const float tc  = std::max(0.0f, std::min(1.0f, t));
+    const float cut = h * 0.24f;
 
-    const float pad     = h * 0.115f;
+    // Chamfered armored track
+    const D2D1_COLOR_F trackFill = Theme::Lerp(Theme::Rgba(40, 14, 24, 0.85f), Theme::Rgba(0, 240, 255, 0.22f), tc);
+    const D2D1_COLOR_F trackEdge = Theme::Lerp(Theme::WithAlpha(Theme::CyberRed, 0.55f), Theme::CyberCyan, tc);
+    FillChamfer(dc, s, x, y, w, h, cut, 0.0f, cut, 0.0f, Theme::WithAlpha(trackFill, trackFill.a * alpha));
+    DrawChamfer(dc, s, x, y, w, h, cut, 0.0f, cut, 0.0f, Theme::WithAlpha(trackEdge, trackEdge.a * alpha), 1.2f);
+
+    // Tactile chamfered sliding core block
+    const float pad     = h * 0.16f;
     const float knobH   = h - pad * 2.0f;
-    const float stretch = std::min(knobH * 0.28f,
-                                   (pressed ? knobH * 0.22f : 0.0f) + std::fabs(velocity) * knobH * 0.045f);
-    const float knobW   = knobH + stretch;
+    const float stretch = std::min(knobH * 0.30f,
+                                   (pressed ? knobH * 0.22f : 0.0f) + std::fabs(velocity) * knobH * 0.04f);
+    const float knobW   = knobH * 1.18f + stretch;
     const float kx      = x + pad + (w - pad * 2.0f - knobW) * tc;
     const float ky      = y + pad;
+    const float kCut    = knobH * 0.22f;
 
-    FillRR(dc, s, kx, ky + 1.2f, knobW, knobH, knobH * 0.5f, Theme::Rgba(0, 0, 0, 0.26f));
-    FillRR(dc, s, kx, ky, knobW, knobH, knobH * 0.5f, Theme::Rgba(255, 255, 255, 1.0f));
+    const D2D1_COLOR_F knobCol = Theme::Lerp(Theme::TextSec, Theme::CyberCyan, tc);
+    FillChamfer(dc, s, kx, ky, knobW, knobH, kCut, 0.0f, kCut, 0.0f, Theme::WithAlpha(knobCol, alpha));
+    if (tc > 0.5f) {
+        // Inner dark tactical notch on active cyan switch core
+        dc->FillRectangle(D2D1::RectF(kx + knobW * 0.44f, ky + knobH * 0.25f, kx + knobW * 0.56f, ky + knobH * 0.75f),
+                          s.Brush(Theme::WithAlpha(Theme::CyberInk, (tc - 0.5f) * 1.8f * alpha)));
+    }
 }
 
 namespace Icons {
@@ -887,6 +1098,18 @@ void Folder(ID2D1DeviceContext* dc, GpuSurface& s, float cx, float cy, float sz,
         }
         p->Release();
     }
+}
+
+void StartMenu(ID2D1DeviceContext* dc, GpuSurface& s, float cx, float cy, float sz, const D2D1_COLOR_F& col) {
+    auto* br  = s.Brush(col);
+    float gap = sz * 0.09f;
+    float q   = sz * 0.34f;
+    float x0  = cx - q - gap * 0.5f;
+    float y0  = cy - q - gap * 0.5f;
+    dc->FillRectangle(D2D1::RectF(x0,           y0,           x0 + q,           y0 + q),           br);
+    dc->FillRectangle(D2D1::RectF(x0 + q + gap, y0,           x0 + q * 2 + gap, y0 + q),           br);
+    dc->FillRectangle(D2D1::RectF(x0,           y0 + q + gap, x0 + q,           y0 + q * 2 + gap), br);
+    dc->FillRectangle(D2D1::RectF(x0 + q + gap, y0 + q + gap, x0 + q * 2 + gap, y0 + q * 2 + gap), br);
 }
 
 void PlayExe(ID2D1DeviceContext* dc, GpuSurface& s, float cx, float cy, float sz, const D2D1_COLOR_F& col) {

@@ -12,11 +12,13 @@ enum class IslandIcon : int {
     Recording  = 2,
     Check      = 3,
     Error      = 4,
+    Gamepad    = 5,
 };
 
-// Authentic iPhone-style Dynamic Island anchored at top-center of the active monitor.
-// GPU-accelerated (Direct2D + DirectComposition + VSync 120/144/240Hz) with liquid spring
-// width/height morphing, live breathing recording indicator, and zero-obstruction click-through.
+// Cyberpunk 2077 Kiroshi Top-HUD Dynamic Island.
+// Enlarged chamfered tactical telemetry capsule locked to native 144/240Hz VSync,
+// featuring holographic scan sweep, pulsing crimson recording core, cached per-second
+// timer formatting, 100% click-through (HTTRANSPARENT), and 5Hz low-power RecMini mode.
 class ToastWindow {
 public:
     ToastWindow() = default;
@@ -25,11 +27,7 @@ public:
     bool Create(HINSTANCE hInst);
     void Destroy();
 
-    // Show a transient Dynamic Island banner (e.g., "正在截图", "已保存截图", "录屏已保存 · 00:14")
-    void ShowBanner(IslandIcon icon, const std::wstring& title, UINT holdMs = 1800);
-
-    // Live Recording Dynamic Island lifecycle:
-    // Expands smoothly to "● 正在录屏  00:00", then morphs down to an unobtrusive mini pill "● 00:14"
+    void ShowBanner(IslandIcon icon, const std::wstring& title, UINT holdMs = 2000);
     void StartRecordingIsland(ULONGLONG recStartMs);
     void StopRecordingIsland(const std::wstring& savedSummary);
     void SetSuppressedByOverlay(bool suppressed);
@@ -41,12 +39,12 @@ public:
 
 private:
     enum class State : int {
-        Hidden            = 0,
-        BannerExpand      = 1,
-        BannerHold        = 2,
-        RecExpanded       = 3,
-        RecMini           = 4,
-        Closing           = 5,
+        Hidden       = 0,
+        BannerExpand = 1,
+        BannerHold   = 2,
+        RecExpanded  = 3,
+        RecMini      = 4,
+        Closing      = 5,
     };
 
     static LRESULT CALLBACK WndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -59,6 +57,7 @@ private:
     void EnsureFonts();
     void ReleaseFonts();
     void SetAnimating(bool on);
+    const std::wstring& CachedDurationStr();
     void Render();
 
     HWND               m_hwnd        = nullptr;
@@ -69,6 +68,7 @@ private:
 
     IDWriteTextFormat* m_fmtTitle    = nullptr;
     IDWriteTextFormat* m_fmtTimer    = nullptr;
+    IDWriteTextFormat* m_fmtTag      = nullptr;
 
     State              m_state       = State::Hidden;
     IslandIcon         m_icon        = IslandIcon::EmeraldDot;
@@ -78,10 +78,15 @@ private:
     ULONGLONG          m_recStartMs  = 0;
     ULONGLONG          m_pulseZeroMs = 0;
 
+    // Cached duration string (formatted only when integer second changes!)
+    uint64_t           m_cachedSec   = UINT64_MAX;
+    std::wstring       m_cachedDur   = L"00:00";
+
     AnimClock          m_clock{};
-    Spring             m_openSpring{};  // [0..1] scale/opacity/rise
-    Spring             m_wSpring{};     // logical pill width (smooth liquid morph!)
-    Spring             m_hSpring{};     // logical pill height
-    Spring             m_contentFade{}; // smooth content fade-in
+    Spring             m_openSpring{};
+    Spring             m_wSpring{};
+    Spring             m_hSpring{};
+    Spring             m_contentFade{};
+    Spring             m_scanSpring{};  // Holographic light sweep on every pop/morph!
     bool               m_animating   = false;
 };

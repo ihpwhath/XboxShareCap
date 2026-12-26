@@ -28,10 +28,10 @@ struct OverlayCallbacks {
     std::function<void()>                           onClosed;
 };
 
-// Apple-grade GPU-accelerated Floating Control HUD triggered by the Xbox Guide button.
-// Rendered via Direct3D 11 + Direct2D 1.1 + DirectWrite + DirectComposition locked to
-// native display VSync (60/120/144/240Hz). Supports live recording state, WASAPI volume,
-// pearlescent gliding focus pill, kill-game guard, and Power (Sleep/Hibernate/Shutdown).
+// Cyberpunk 2077 Kiroshi Optics Floating Control HUD triggered by the Xbox Guide button.
+// 144/240Hz Direct2D + DirectComposition with asymmetric chamfered armor geometry,
+// gliding Electric Yellow selection block, slanted 22-cell Cyan audio energy meter,
+// live recording state, and kinetic shockwave + holographic scan-sweep FX on every interaction.
 class OverlayWindow {
 public:
     OverlayWindow() = default;
@@ -43,8 +43,8 @@ public:
     void Show();
     void ShowPowerMenu();
     void ShowShutdownConfirm();
-    void Hide();          // Smooth iOS spring dismiss
-    void HideImmediate(); // Instant hide (before capture / suspend / PadCommander)
+    void Hide();
+    void HideImmediate();
     void StepAnimation();
 
     bool     IsVisible() const { return m_visible && !m_closing; }
@@ -98,6 +98,11 @@ private:
     void ReleaseFonts();
     void SetAnimating(bool on);
     void FinishHide();
+    void TriggerCyberPulse(float cx, float cy, const D2D1_COLOR_F& col, bool strongGlitch = false);
+    void TriggerTilePulse(int idx);
+    void TriggerPowerPulse(int idx);
+    const std::wstring& CachedClockStr();
+    const std::wstring& CachedRecDurStr();
     void Render();
 
     int  HitTestButton(int x, int y) const;
@@ -120,6 +125,7 @@ private:
 
     IDWriteTextFormat*   m_fmtTitle    = nullptr;
     IDWriteTextFormat*   m_fmtClock    = nullptr;
+    IDWriteTextFormat*   m_fmtMicro    = nullptr;
     IDWriteTextFormat*   m_fmtRecPill  = nullptr;
     IDWriteTextFormat*   m_fmtLabel    = nullptr;
     IDWriteTextFormat*   m_fmtVol      = nullptr;
@@ -133,6 +139,12 @@ private:
 
     bool                 m_isRecording = false;
     ULONGLONG            m_recStartMs  = 0;
+
+    // Zero-alloc cached display strings
+    int                  m_cachedMin   = -1;
+    std::wstring         m_cachedClock = L"00:00";
+    uint64_t             m_cachedRecS  = UINT64_MAX;
+    std::wstring         m_cachedRec   = L"00:00";
 
     Mode                 m_mode        = Mode::MainMenu;
     int                  m_selected    = 0;
@@ -156,6 +168,12 @@ private:
     Spring               m_modeSpring{};
     Spring               m_pressSpring{};
     Spring               m_volSpring{};
+    Spring               m_scanSpring{};   // Holographic scan-sweep beam
+    Spring               m_fxSpring{};     // Kinetic shockwave ripple [0..1]
+    Spring               m_glitchSpring{}; // Brief Kiroshi RGB split kick [1..0]
+    float                m_fxX         = 0.0f;
+    float                m_fxY         = 0.0f;
+    D2D1_COLOR_F         m_fxCol       = Theme::CyberYellow;
     Spring               m_tileFocus[ACT_COUNT]{};
     Spring               m_powerFocus[PWR_COUNT]{};
 

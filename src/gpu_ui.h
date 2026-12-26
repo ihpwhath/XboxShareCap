@@ -18,7 +18,7 @@
 #endif
 
 // ============================================================================
-// Apple Obsidian Glass + Emerald Jewel Design Tokens (Direct2D sRGB floats)
+// Cyberpunk 2077 — Night City / Kiroshi Optics Design Tokens (Direct2D sRGB)
 // ============================================================================
 namespace Theme {
 
@@ -42,37 +42,35 @@ inline D2D1_COLOR_F WithAlpha(D2D1_COLOR_F c, float a) {
     return c;
 }
 
-// Surfaces — Cool-Neutral Obsidian Glass
-inline constexpr D2D1_COLOR_F ObsidianTop  = Rgba( 28,  31,  38, 0.96f);
-inline constexpr D2D1_COLOR_F ObsidianBot  = Rgba( 15,  17,  22, 0.97f);
-inline constexpr D2D1_COLOR_F CardFill     = Rgba(255, 255, 255, 0.045f);
-inline constexpr D2D1_COLOR_F CardHover    = Rgba(255, 255, 255, 0.085f);
-inline constexpr D2D1_COLOR_F CardBorder   = Rgba(255, 255, 255, 0.085f);
-inline constexpr D2D1_COLOR_F CardRimTop   = Rgba(255, 255, 255, 0.145f);
-inline constexpr D2D1_COLOR_F PanelRimTop  = Rgba(255, 255, 255, 0.22f);
-inline constexpr D2D1_COLOR_F PanelRimBot  = Rgba(255, 255, 255, 0.055f);
-inline constexpr D2D1_COLOR_F PanelShadow  = Rgba(  0,   0,   0, 0.72f);
-inline constexpr D2D1_COLOR_F Divider      = Rgba(255, 255, 255, 0.065f);
-inline constexpr D2D1_COLOR_F TrackBg      = Rgba(255, 255, 255, 0.10f);
-inline constexpr D2D1_COLOR_F SwitchOff    = Rgba(255, 255, 255, 0.16f);
+// Surfaces — Deep Night City Crimson-Obsidian Void
+inline constexpr D2D1_COLOR_F CyberBgTop   = Rgba( 24,  10,  16, 0.965f);
+inline constexpr D2D1_COLOR_F CyberBgBot   = Rgba(  9,   6,  11, 0.985f);
+inline constexpr D2D1_COLOR_F SlotFill     = Rgba( 28,  13,  20, 0.88f);
+inline constexpr D2D1_COLOR_F SlotHover    = Rgba( 44,  19,  30, 0.92f);
+inline constexpr D2D1_COLOR_F CardDark     = Rgba( 16,   8,  13, 0.92f);
+inline constexpr D2D1_COLOR_F CardCyanTint = Rgba(  9,  24,  30, 0.92f);
+inline constexpr D2D1_COLOR_F CardRedTint  = Rgba( 46,  12,  20, 0.92f);
+inline constexpr D2D1_COLOR_F Divider      = Rgba(255,  52,  78, 0.22f);
+inline constexpr D2D1_COLOR_F DividerCyan  = Rgba(  0, 240, 255, 0.24f);
+inline constexpr D2D1_COLOR_F TrackBg      = Rgba(255, 255, 255, 0.085f);
 
-// Apple Dark System Accents (Refined Emerald + Coral Crimson)
-inline constexpr D2D1_COLOR_F Emerald      = Rgba( 48, 209,  88, 1.00f); // Apple #30D158
-inline constexpr D2D1_COLOR_F EmeraldDeep  = Rgba( 28, 168,  66, 1.00f);
-inline constexpr D2D1_COLOR_F EmeraldTop   = Rgba( 44, 194,  82, 1.00f);
-inline constexpr D2D1_COLOR_F EmeraldTile  = Rgba( 34,  50,  42, 0.96f);
-inline constexpr D2D1_COLOR_F EmeraldTile2 = Rgba( 24,  38,  31, 0.96f);
-inline constexpr D2D1_COLOR_F EmeraldGlow  = Rgba( 48, 209,  88, 0.22f);
-inline constexpr D2D1_COLOR_F EmeraldBadge = Rgba( 48, 209,  88, 0.15f);
+// Signature Cyberpunk 2077 Chromatic Triad
+inline constexpr D2D1_COLOR_F CyberRed     = Rgba(255,  52,  78, 1.00f); // #FF344E CP2077 Coral Crimson
+inline constexpr D2D1_COLOR_F CyberRedDeep = Rgba(185,  24,  48, 1.00f);
+inline constexpr D2D1_COLOR_F CyberYellow  = Rgba(252, 238,  10, 1.00f); // #FCEE0A Night City Electric Yellow
+inline constexpr D2D1_COLOR_F CyberYelDeep = Rgba(222, 206,   4, 1.00f);
+inline constexpr D2D1_COLOR_F CyberCyan    = Rgba(  0, 240, 255, 1.00f); // #00F0FF Kiroshi Cyan
+inline constexpr D2D1_COLOR_F CyberCyanDim = Rgba(  0, 180, 205, 1.00f);
+inline constexpr D2D1_COLOR_F CyberInk     = Rgba( 10,   7,  12, 1.00f); // Razor black text/icon on Yellow
 
-inline constexpr D2D1_COLOR_F Crimson      = Rgba(255,  69,  58, 1.00f); // Apple #FF453A
-inline constexpr D2D1_COLOR_F CrimsonGlass = Rgba( 62,  24,  26, 0.94f);
-inline constexpr D2D1_COLOR_F CrimsonGlow  = Rgba(255,  69,  58, 0.24f);
+// Compatibility aliases for shared callers
+inline constexpr D2D1_COLOR_F Emerald      = CyberCyan;
+inline constexpr D2D1_COLOR_F Crimson      = CyberRed;
 
-// Crisp Optical Typography
-inline constexpr D2D1_COLOR_F TextPri      = Rgba(245, 245, 247, 1.00f); // Apple #F5F5F7
-inline constexpr D2D1_COLOR_F TextSec      = Rgba(158, 162, 172, 1.00f);
-inline constexpr D2D1_COLOR_F TextMuted    = Rgba(104, 108, 118, 1.00f);
+// High-Contrast Tactical Typography
+inline constexpr D2D1_COLOR_F TextPri      = Rgba(244, 238, 232, 1.00f);
+inline constexpr D2D1_COLOR_F TextSec      = Rgba(178, 138, 150, 1.00f);
+inline constexpr D2D1_COLOR_F TextMuted    = Rgba(116,  86,  98, 1.00f);
 
 } // namespace Theme
 
@@ -98,14 +96,12 @@ public:
     IDWriteFactory*      DWrite()      const { return m_dwriteFactory; }
     ID2D1StrokeStyle*    RoundStroke() const { return m_roundStroke; }
 
-    // Create a cached GPU text format (Segoe UI for crisp digits/Latin, Microsoft YaHei UI for CJK)
     IDWriteTextFormat* CreateTextFormat(const wchar_t* family, float pxSize,
                                         DWRITE_FONT_WEIGHT weight,
                                         DWRITE_TEXT_ALIGNMENT hAlign,
                                         DWRITE_PARAGRAPH_ALIGNMENT vAlign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                                         bool ellipsis = true);
 
-    // Cached DPI queries & natural numeric comparator
     static UINT GetMonitorDpi(HMONITOR mon);
     static UINT GetWindowDpi(HWND hwnd);
     static int  NaturalCompareW(const wchar_t* a, const wchar_t* b);
@@ -126,8 +122,7 @@ private:
 };
 
 // ============================================================================
-// Hardware VSync Animation Pacer (iPhone ProMotion CADisplayLink equivalent)
-// Blocks on DwmFlush() ONLY while active (60/120/144/240Hz); 0.00% CPU idle.
+// Hardware VSync Animation Pacer (Native DwmFlush — 60/120/144/240Hz, 0% idle)
 // ============================================================================
 class VsyncPacer {
 public:
@@ -154,7 +149,6 @@ private:
 
 // ============================================================================
 // Per-Window Hardware-Accelerated DirectComposition + Direct2D Surface
-// Zero-copy GPU Flip-Model SwapChain with Premultiplied Alpha & Cached Brush/Icon
 // ============================================================================
 class GpuSurface {
 public:
@@ -167,16 +161,20 @@ public:
     void SetVisualScale(float sx, float sy);
     void Release();
 
-    // Begins GPU drawing (returns nullptr if device unavailable)
     ID2D1DeviceContext* BeginDraw();
-    // Commits Direct2D + Presents Flip-Model SwapChain (handles device-lost cleanly)
     void EndDraw();
 
-    ID2D1SolidColorBrush* Brush(const D2D1_COLOR_F& col);
-    ID2D1Bitmap*          GetAppIcon(HINSTANCE hInst, int pxSize);
+    ID2D1SolidColorBrush*  Brush(const D2D1_COLOR_F& col);
+    ID2D1BitmapBrush*      ScanlineBrush();
+    ID2D1PathGeometry*     GetPanelGeo(float x, float y, float w, float h, float cut);
+    ID2D1Bitmap*           GetAppIcon(HINSTANCE hInst, int pxSize);
+    // Converts any Win32 HICON (e.g. .lnk / .exe Shell icon) into a premultiplied GPU ID2D1Bitmap*
+    // Caller owns and must Release() the returned ID2D1Bitmap*.
+    ID2D1Bitmap*           CreateBitmapFromHIcon(HICON hIcon);
 
-    int Width()  const { return m_w; }
-    int Height() const { return m_h; }
+    int      Width()      const { return m_w; }
+    int      Height()     const { return m_h; }
+    uint32_t Generation() const { return m_gen; }
 
 private:
     bool RebuildTargetBitmap();
@@ -194,35 +192,63 @@ private:
     ID2D1DeviceContext*   m_dc        = nullptr;
     ID2D1Bitmap1*         m_targetBmp = nullptr;
     ID2D1SolidColorBrush* m_brush     = nullptr;
+    ID2D1Bitmap*          m_scanBmp   = nullptr;
+    ID2D1BitmapBrush*     m_scanBrush = nullptr;
+    ID2D1PathGeometry*    m_panelGeo  = nullptr;
+    float                 m_pgX = 0, m_pgY = 0, m_pgW = 0, m_pgH = 0, m_pgCut = 0;
     ID2D1Bitmap*          m_iconBmp   = nullptr;
     int                   m_iconPx    = 0;
 };
 
 // ============================================================================
-// Shared Apple-Grade GPU Drawing Primitives & SF-Symbols Vector Icons
+// Cyberpunk 2077 Chamfered Armor Primitives & Tactical Vector Icons
 // ============================================================================
 namespace Gfx {
 
+// Rounded helpers (kept for micro elements / ellipses)
 void FillRR(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h, float r, const D2D1_COLOR_F& col);
 void DrawRR(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h, float r, const D2D1_COLOR_F& col, float strokeW = 1.0f);
-void FillVertGradRR(ID2D1DeviceContext* dc, float x, float y, float w, float h, float r, const D2D1_COLOR_F& cTop, const D2D1_COLOR_F& cBot);
+
+// Core 2077 45-degree Asymmetric Chamfered Polygon primitives
+ID2D1PathGeometry* CreateChamferGeo(float x, float y, float w, float h, float tl, float tr, float br, float bl);
+void FillChamfer(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h,
+                 float tl, float tr, float br, float bl, const D2D1_COLOR_F& col);
+void DrawChamfer(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h,
+                 float tl, float tr, float br, float bl, const D2D1_COLOR_F& col, float strokeW = 1.2f);
+void FillVertGradChamfer(ID2D1DeviceContext* dc, float x, float y, float w, float h,
+                         float tl, float tr, float br, float bl,
+                         const D2D1_COLOR_F& cTop, const D2D1_COLOR_F& cBot);
+
+// Diagonal industrial hazard stripes (///), clipped to target rectangle
+void DrawHazardStripes(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h,
+                       float stripeW, float gapW, const D2D1_COLOR_F& col);
+
 void DrawTextStr(ID2D1DeviceContext* dc, GpuSurface& s, const std::wstring& txt, IDWriteTextFormat* fmt,
                  float x, float y, float w, float h, const D2D1_COLOR_F& col);
 
-// Signature Apple Obsidian Glass floating panel (feathered shadow + vertical obsidian gradient +
-// radial top studio dome light + dark grounding hairline + specular optical rim).
-void DrawGlassPanel(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h, float r,
-                    float scale, bool dangerRim = false);
+// Signature Cyberpunk 2077 Kiroshi HUD Chassis:
+// Chamfered drop shadow + crimson-obsidian gradient + subtle dual-neon radial bleed +
+// GPU scanlines + outer chamfer border + glowing L-rails + floating targeting corner ticks +
+// stepped top telemetry tab + 144Hz holographic scan sweep beam.
+void DrawCyberPanel(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h,
+                    float cut, float scale, float alpha,
+                    const D2D1_COLOR_F& primaryAccent,
+                    const D2D1_COLOR_F& secondaryAccent,
+                    const wchar_t* tabTag = nullptr,
+                    IDWriteTextFormat* tabFmt = nullptr,
+                    bool dangerHazard = false,
+                    float scanProgress = 1.0f);
 
-// Inset elevated dark glass card with top specular bevel
-void DrawGlassCard(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h, float r,
-                   const D2D1_COLOR_F& borderCol, float borderW = 1.0f);
+// Chamfered armored inset card with glowing corner rail
+void DrawCyberCard(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h,
+                   float cut, const D2D1_COLOR_F& fillCol, const D2D1_COLOR_F& borderCol,
+                   float borderW = 1.0f);
 
-// Apple iOS UISwitch with velocity-driven tactile pill stretch & contact shadow
-void DrawIosSwitch(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h,
-                   float t, float velocity, bool pressed);
+// Cyberpunk 2077 Armored Chamfered Toggle Switch (Cyan ON / Crimson-Wireframe OFF)
+void DrawCyberSwitch(ID2D1DeviceContext* dc, GpuSurface& s, float x, float y, float w, float h,
+                     float t, float velocity, bool pressed, float alpha = 1.0f);
 
-// Crisp SF-Symbols-grade GPU Vector Icons (consistent optical stroke & round caps)
+// Crisp Vector Tactical Icons
 namespace Icons {
     void Camera         (ID2D1DeviceContext* dc, GpuSurface& s, float cx, float cy, float sz, const D2D1_COLOR_F& col);
     void Record         (ID2D1DeviceContext* dc, GpuSurface& s, float cx, float cy, float sz, const D2D1_COLOR_F& col);
@@ -240,6 +266,7 @@ namespace Icons {
     void Gamepad        (ID2D1DeviceContext* dc, GpuSurface& s, float cx, float cy, float sz, const D2D1_COLOR_F& col);
     void Drive          (ID2D1DeviceContext* dc, GpuSurface& s, float cx, float cy, float sz, const D2D1_COLOR_F& col);
     void Folder         (ID2D1DeviceContext* dc, GpuSurface& s, float cx, float cy, float sz, const D2D1_COLOR_F& col);
+    void StartMenu      (ID2D1DeviceContext* dc, GpuSurface& s, float cx, float cy, float sz, const D2D1_COLOR_F& col);
     void PlayExe        (ID2D1DeviceContext* dc, GpuSurface& s, float cx, float cy, float sz, const D2D1_COLOR_F& col);
     void FileDoc        (ID2D1DeviceContext* dc, GpuSurface& s, float cx, float cy, float sz, const D2D1_COLOR_F& col);
     void ShieldPause    (ID2D1DeviceContext* dc, GpuSurface& s, float cx, float cy, float sz, const D2D1_COLOR_F& col);

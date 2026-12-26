@@ -14,9 +14,9 @@ struct UiCallbacks {
     std::function<void()>                 onExitApp;
 };
 
-// Apple-grade GPU-accelerated Settings Window (Direct2D + DirectComposition + native VSync).
-// Fixed-size borderless Obsidian Glass panel with zero white flash, zero resize jitter,
-// iOS NavigationStack horizontal push/pop into Advanced settings, and tactile UISwitches.
+// Cyberpunk 2077 Cyberdeck Settings Terminal (Direct2D + DirectComposition + 144/240Hz VSync).
+// Fixed-size borderless chamfered Kiroshi chassis with zero white flash, zero resize jitter,
+// iOS-grade horizontal NavigationStack slide, 2077 armored switches, and kinetic shockwave FX.
 class SettingsWindow {
 public:
     SettingsWindow() = default;
@@ -75,11 +75,12 @@ private:
     void ReleaseFonts();
     void SetAnimating(bool on);
     void SyncSpringTargets(bool instant);
+    void TriggerCyberPulse(float cx, float cy, const D2D1_COLOR_F& col, bool scanSweep = false);
     void FinishHide();
     void Render();
 
     HitId HitTest(int x, int y) const;
-    void  OnClick(HitId id);
+    void  OnClick(HitId id, int clickX, int clickY);
     static int LongPressMsToIdx(int ms);
     static int IdxToLongPressMs(int idx);
 
@@ -91,6 +92,8 @@ private:
     float              m_fontScale     = 0.0f;
 
     IDWriteTextFormat* m_fmtBrand      = nullptr;
+    IDWriteTextFormat* m_fmtMicro      = nullptr;
+    IDWriteTextFormat* m_fmtMicroLeft  = nullptr;
     IDWriteTextFormat* m_fmtNavTitle   = nullptr;
     IDWriteTextFormat* m_fmtHeroTitle  = nullptr;
     IDWriteTextFormat* m_fmtBadge      = nullptr;
@@ -110,11 +113,16 @@ private:
 
     AnimClock          m_clock{};
     Spring             m_openSpring{};
-    Spring             m_pageSpring{};      // 0 = Main, 1 = Advanced (iOS NavigationStack)
-    Spring             m_toggleSpring[5]{}; // 5 UISwitches
-    Spring             m_fbSegSpring{};     // 0..2
-    Spring             m_lpSegSpring{};     // 0..3
-    Spring             m_btnPress[2]{};     // Bottom left / right buttons
+    Spring             m_pageSpring{};
+    Spring             m_toggleSpring[5]{};
+    Spring             m_fbSegSpring{};
+    Spring             m_lpSegSpring{};
+    Spring             m_btnPress[2]{};
+    Spring             m_scanSpring{};
+    Spring             m_fxSpring{};
+    float              m_fxX           = 0.0f;
+    float              m_fxY           = 0.0f;
+    D2D1_COLOR_F       m_fxCol         = Theme::CyberCyan;
 
     std::vector<HitRect> m_hits;
     RECT               m_headerDragRect{};
