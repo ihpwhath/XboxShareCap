@@ -232,6 +232,7 @@ ForegroundTargetInfo CaptureForegroundTarget() {
     wchar_t titleBuf[256]{};
     GetWindowTextW(fg, titleBuf, static_cast<int>(std::size(titleBuf)));
 
+    info.hwnd        = fg;
     info.pid         = pid;
     info.exeName     = exe;
     info.windowTitle = titleBuf;
@@ -315,7 +316,7 @@ void ClearSuspendedRecoveryFile() {
 // whether there was a freezable foreground app at all, so callers can tell
 // "nothing to freeze" (desktop / own window) from "freeze was refused"
 // (elevated or anti-cheat-protected game).
-bool SuspendForegroundGame(bool* hadTarget = nullptr) {
+bool SuspendCapturedGame(const ForegroundTargetInfo& captured, bool* hadTarget = nullptr) {
     if (hadTarget) *hadTarget = false;
     if (g_hHostWnd) KillTimer(g_hHostWnd, TIMER_RESUME_GAME);
     if (g_suspendedProc) {
@@ -328,7 +329,7 @@ bool SuspendForegroundGame(bool* hadTarget = nullptr) {
     // the foreground app on the desktop also stalled the overlay entrance
     // (AttachThreadInput to a suspended thread, DWM holding its frame).
     {
-        HWND fg = GetForegroundWindow();
+        HWND fg = captured.hwnd;
         RECT wr{};
         if (!fg || !GetWindowRect(fg, &wr)) return false;
         HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
@@ -342,7 +343,7 @@ bool SuspendForegroundGame(bool* hadTarget = nullptr) {
         if (winW < monW * 98 / 100 || winH < monH * 98 / 100) return false;
     }
 
-    ForegroundTargetInfo target = CaptureForegroundTarget();
+    const ForegroundTargetInfo& target = captured;
     if (target.pid == 0 || !target.killable) return false;
     if (_wcsicmp(target.exeName.c_str(), L"XboxShareCap.exe") == 0) return false;
     if (hadTarget) *hadTarget = true;
@@ -522,6 +523,11 @@ void SyncForegroundShield(bool force = false) {
 }
 
 void EnforceModalForegroundIfNeeded() {
+    // Never fight for foreground while the game is frozen: attaching our
+    // UI thread to a suspended process thread deadlocks the UI (v6.3.0
+    // froze the whole PC this way). The overlay already owns foreground
+    // before the freeze happens; if it somehow does not, leave it.
+    if (g_suspendedProc) return;
     if (g_tray.IsMenuOpen() || g_commander.IsModalShellBusy()) return;
 
     HWND      modalHwnd = nullptr;
@@ -576,9 +582,14 @@ void OnFloatingSurfaceClosed() {
     // WM_ACTIVATE(WA_ACTIVE) handler sees the controller immediately free!
     g_input.SetForegroundShield(nullptr);
     // Unfreeze the game shortly after close (covers overlay -> file-manager
-    // transitions and pad button-release bleed-through).
-    ScheduleResumeSuspendedGame();
-    MaybeRestorePreviousForeground();
+    // transitions and pad button-release bleed-through). Foreground restore
+    // must wait until after the resume: restoring focus to a still-frozen
+    // game deadlocks the UI thread (see EnforceModalForegroundIfNeeded).
+    if (g_suspendedProc) {
+        ScheduleResumeSuspendedGame();
+    } else {
+        MaybeRestorePreviousForeground();
+    }
     SyncForegroundShield();
     UpdateTimersForCurrentState();
 }
@@ -843,10 +854,11 @@ void OpenFileManager() {
     if (!fromOverlay) {
         RememberPreviousForegroundIfExternal();
     }
-    // Freeze the foreground game while the file manager is up (no-op when
-    // coming from the overlay, which already froze it; also cancels any
-    // pending resume from the overlay closing).
-    SuspendForegroundGame();
+    // Capture before showing; freeze after the commander owns foreground
+    // (freezing first deadlocks the focus steal -- see ToggleOverlay).
+    // No-op when coming from the overlay, which already froze the game;
+    // also cancels any pending resume from the overlay closing.
+    ForegroundTargetInfo target = CaptureForegroundTarget();
 
     g_toast.SetSuppressedByOverlay(true);
     g_input.ResetOverlayNavState();
@@ -854,6 +866,7 @@ void OpenFileManager() {
 
     g_backdrop.ShowOnMonitor(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST), g_commander.GetHwnd());
     g_commander.Show();
+    SuspendCapturedGame(target);
 
     if (fromOverlay) {
         g_suppressFocusReturn = true;
@@ -877,16 +890,19 @@ void ToggleOverlay() {
         g_suppressFocusReturn = false;
         g_input.ResetOverlayNavState();
         g_escWasDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-        g_overlay.SetForegroundTarget(CaptureForegroundTarget());
-        // Freeze the game before the overlay takes focus: this is what
-        // actually blocks pad input from reaching it (XInput cannot be
-        // fenced off by focus), and it frees GPU/CPU for overlay animation.
-        SuspendForegroundGame();
+        ForegroundTargetInfo target = CaptureForegroundTarget();
+        g_overlay.SetForegroundTarget(target);
         g_overlay.SetRecordingState(g_isRecording, g_recStartMs);
         g_toast.SetSuppressedByOverlay(true);
         PlayHapticIfEnabled(HapticCue::Tick);
         g_backdrop.ShowOnMonitor(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST), g_overlay.GetHwnd());
         g_overlay.Show();
+        // Freeze the game only AFTER the overlay owns foreground.
+        // Freezing first and then stealing focus deadlocks: the focus
+        // steal attaches our UI thread to the frozen game thread.
+        // The freeze is what actually blocks pad input (XInput cannot
+        // be fenced off by focus) and frees GPU/CPU for the animation.
+        SuspendCapturedGame(target);
     }
     UpdateTimersForCurrentState();
 }
@@ -1126,6 +1142,9 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     // scheduled; only unfreeze when nothing modal is up.
                     if (!g_overlay.IsWindowShown() && !g_commander.IsWindowShown()) {
                         ResumeSuspendedGame();
+                        if (!g_suspendedProc) {
+                            MaybeRestorePreviousForeground();
+                        }
                     }
                     return 0;
 
@@ -1296,10 +1315,13 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case IDM_TRAY_SHUTDOWN:
                     g_suppressFocusReturn = false;
                     g_input.ResetOverlayNavState();
-                    SuspendForegroundGame();
-                    g_toast.SetSuppressedByOverlay(true);
-                    g_overlay.ShowShutdownConfirm();
-                    g_backdrop.ShowOnMonitor(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST), g_overlay.GetHwnd());
+                    {
+                        ForegroundTargetInfo target = CaptureForegroundTarget();
+                        g_toast.SetSuppressedByOverlay(true);
+                        g_backdrop.ShowOnMonitor(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST), g_overlay.GetHwnd());
+                        g_overlay.ShowShutdownConfirm();
+                        SuspendCapturedGame(target);
+                    }
                     UpdateTimersForCurrentState();
                     return 0;
                 case IDM_TRAY_AUTOSTART: {

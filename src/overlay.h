@@ -9,6 +9,7 @@
 #include <string>
 
 struct ForegroundTargetInfo {
+    HWND         hwnd = nullptr;
     DWORD        pid = 0;
     std::wstring exeName;
     std::wstring windowTitle;

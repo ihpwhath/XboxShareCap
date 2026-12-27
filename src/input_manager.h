@@ -3,6 +3,7 @@
 #include "common.h"
 #include "gameinput_min.h"
 
+#include <atomic>
 #include <unordered_map>
 #include <vector>
 
@@ -153,6 +154,7 @@ private:
     WORD             m_hapticR2           = 0;
     UINT             m_hapticDur2Ms       = 0;
     bool             m_motorsRunning      = false;
+    std::atomic<unsigned long long> m_hapticGen{0}; // Failsafe stop generation
 
     // Edge-detection & directional repeat state for UI navigation
     bool             m_navPrevA           = false;

@@ -1,5 +1,7 @@
 #include "input_manager.h"
 
+#include <thread>
+
 #ifndef DIRECTINPUT_VERSION
 #define DIRECTINPUT_VERSION 0x0800
 #endif
@@ -736,6 +738,26 @@ void InputManager::PlayHaptic(HapticCue cue) {
 
     SetAllMotors(l1, r1);
     SetTimer(m_hwnd, TIMER_HAPTIC_STEP, d1, nullptr);
+
+    // Failsafe: the stop above depends on the UI thread timer. If the UI
+    // thread ever blocks (v6.3.0 deadlocked it against a frozen game),
+    // the motors would run forever. A detached thread force-stops them
+    // after the cue's total duration unless a newer cue superseded it.
+    const unsigned long long gen = ++m_hapticGen;
+    const UINT totalMs = d1 + (m_hapticStage == 2 ? 42 + (m_hapticDur2Ms ? m_hapticDur2Ms : 22) : 0);
+    auto* setState = m_xinputSetState;
+    auto* getState = m_xinputGetState;
+    std::thread([this, gen, totalMs, setState, getState]() {
+        Sleep(totalMs + 120);
+        if (m_hapticGen.load() != gen) return;
+        XInputVibration vib{0, 0};
+        for (DWORD i = 0; i < 4; ++i) {
+            XInputStateEx st{};
+            if (getState(i, &st) == ERROR_SUCCESS) setState(i, &vib);
+        }
+        m_motorsRunning = false;
+        m_hapticStage   = 0;
+    }).detach();
 }
 
 void InputManager::OnHapticTimer() {

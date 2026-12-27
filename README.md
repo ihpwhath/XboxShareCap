@@ -63,8 +63,8 @@
 3. 截图与录屏通过触发 **NVIDIA App / GeForce Experience** 游戏内覆盖层快捷键实现（默认 `Alt+F1` 截图、`Alt+F9` 录屏），请确保 NVIDIA 覆盖层处于开启状态。
 
 > **v6.3.1 文件校验（Personal Xbox Icon Edition）**
-> - 文件大小：`709,632 bytes`（约 `0.68 MiB`）
-> - `SHA-256`：`858022eab76e874de3d448f8a904d148624079c6efe0789650b8cb58a63dbd93`
+> - 文件大小：`710,656 bytes`（约 `0.68 MiB`）
+> - `SHA-256`：`754273dbb41b9c692729ff8396a481ada4f81aa8aea4991430d00ab3496f7f60`
 
 ---
 
