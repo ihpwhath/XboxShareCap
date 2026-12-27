@@ -45,6 +45,7 @@ HANDLE               g_suspendedProc       = nullptr;
 int                  g_resumeRetryCount    = 0;
 ULONGLONG            g_lastShieldMaintainMs = 0;
 bool                 g_deferShieldTeardown  = false; // Shield release deferred past close animation
+std::wstring         g_freezeStatus; // Last freeze result, shown on overlay (diagnostics)
 
 // Live NVIDIA recording toggle tracker (synced across Share key, Overlay, Dynamic Island & Tray)
 bool                 g_isRecording         = false;
@@ -196,12 +197,14 @@ ForegroundTargetInfo CaptureForegroundTarget() {
     ForegroundTargetInfo info{};
     HWND fg = GetForegroundWindow();
     if (!fg || IsProtectedShellWindow(fg)) {
+        g_freezeStatus = L"FREEZE: NO TARGET (shell/desktop foreground)";
         return info;
     }
 
     DWORD pid = 0;
     GetWindowThreadProcessId(fg, &pid);
     if (pid == 0 || pid == GetCurrentProcessId()) {
+        g_freezeStatus = L"FREEZE: NO TARGET (own window foreground)";
         return info;
     }
 
@@ -227,6 +230,7 @@ ForegroundTargetInfo CaptureForegroundTarget() {
     }
 
     if (IsProtectedSystemProcess(exe)) {
+        g_freezeStatus = L"FREEZE: SKIP protected " + exe;
         return info;
     }
 
@@ -331,12 +335,19 @@ bool SuspendCapturedGame(const ForegroundTargetInfo& captured, bool* hadTarget =
     // windowed / 1080p-on-1600p games, so the game kept seeing the pad.
     const ForegroundTargetInfo& target = captured;
     if (target.pid == 0 || !target.killable) return false;
-    if (_wcsicmp(target.exeName.c_str(), L"XboxShareCap.exe") == 0) return false;
+    if (_wcsicmp(target.exeName.c_str(), L"XboxShareCap.exe") == 0) {
+        g_freezeStatus = L"FREEZE: SKIP own exe";
+        return false;
+    }
     if (hadTarget) *hadTarget = true;
 
     HANDLE hProc = OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
                                FALSE, target.pid);
-    if (!hProc) return false;
+    if (!hProc) {
+        g_freezeStatus = L"FREEZE FAIL open err=" + std::to_wstring(GetLastError()) +
+                         L" " + target.exeName + L" pid=" + std::to_wstring(target.pid);
+        return false;
+    }
 
     // Re-verify identity on the opened handle (guards against PID reuse
     // between capturing the foreground window and opening the process).
@@ -352,10 +363,14 @@ bool SuspendCapturedGame(const ForegroundTargetInfo& captured, bool* hadTarget =
     }
 
     auto ntSuspend = GetNtSuspendFn();
-    if (!ntSuspend || ntSuspend(hProc) < 0) {
+    const long ntStatus = ntSuspend ? ntSuspend(hProc) : -1;
+    if (!ntSuspend || ntStatus < 0) {
+        g_freezeStatus = L"FREEZE FAIL ntstatus=" + std::to_wstring(ntStatus) +
+                         L" " + target.exeName + L" pid=" + std::to_wstring(target.pid);
         CloseHandle(hProc);
         return false;
     }
+    g_freezeStatus = L"FROZEN " + target.exeName + L" pid=" + std::to_wstring(target.pid);
 
     g_suspendedProc    = hProc;
     g_resumeRetryCount = 0;
@@ -905,6 +920,7 @@ void ToggleOverlay() {
         // The freeze is what actually blocks pad input (XInput cannot
         // be fenced off by focus) and frees GPU/CPU for the animation.
         SuspendCapturedGame(target);
+        g_overlay.SetFreezeStatus(std::wstring(L"v") + APP_VERSION + L" " + g_freezeStatus);
     }
     UpdateTimersForCurrentState();
 }

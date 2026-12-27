@@ -57,6 +57,7 @@ public:
     ULONGLONG GetShowTickMs() const { return m_showTickMs; }
 
     void SetForegroundTarget(const ForegroundTargetInfo& target);
+    void SetFreezeStatus(const std::wstring& status) { m_freezeStatus = status; }
     void SetRecordingState(bool recording, ULONGLONG recStartMs);
 
     void HandleNav(OverlayNavKey key);
@@ -187,5 +188,6 @@ private:
     RECT                 m_confirmRects[2]{};
     RECT                 m_powerRects[PWR_COUNT]{};
     ForegroundTargetInfo m_target{};
+    std::wstring         m_freezeStatus;
     OverlayCallbacks     m_cb{};
 };
