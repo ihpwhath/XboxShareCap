@@ -325,25 +325,10 @@ bool SuspendCapturedGame(const ForegroundTargetInfo& captured, bool* hadTarget =
         return true;
     }
 
-    // Only freeze a window that (nearly) covers its monitor: a fullscreen /
-    // borderless game. Windowed desktop apps are never frozen -- freezing
-    // the foreground app on the desktop also stalled the overlay entrance
-    // (AttachThreadInput to a suspended thread, DWM holding its frame).
-    {
-        HWND fg = captured.hwnd;
-        RECT wr{};
-        if (!fg || !GetWindowRect(fg, &wr)) return false;
-        HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
-        const int monW = mi.rcMonitor.right - mi.rcMonitor.left;
-        const int monH = mi.rcMonitor.bottom - mi.rcMonitor.top;
-        const int winW = wr.right - wr.left;
-        const int winH = wr.bottom - wr.top;
-        if (winW < monW * 98 / 100 || winH < monH * 98 / 100) return false;
-    }
-
+    // Freeze whatever external app owned foreground (shell/system
+    // processes are already excluded by CaptureForegroundTarget).
+    // A fullscreen-coverage check here (v6.3.1) silently skipped
+    // windowed / 1080p-on-1600p games, so the game kept seeing the pad.
     const ForegroundTargetInfo& target = captured;
     if (target.pid == 0 || !target.killable) return false;
     if (_wcsicmp(target.exeName.c_str(), L"XboxShareCap.exe") == 0) return false;
