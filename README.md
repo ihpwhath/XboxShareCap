@@ -4,12 +4,12 @@
 
 **专为 Windows 11 LTSC（无 Xbox Game Bar）打造的赛博朋克 2077 风格原生手柄增强中控台**
 
-*单文件 `1.6 MB` · 纯原生 C++20 / Direct2D 144Hz GPU 渲染 · 100% 离线零遥测 · 绿色免安装*
+*单文件 `0.68 MB` · 纯原生 C++20 / Direct2D 144Hz GPU 渲染 · 100% 离线零遥测 · 绿色免安装*
 
-[![Release](https://img.shields.io/badge/Release-v6.2.0-FCEE0A?style=flat-square&logo=github&logoColor=000)](https://github.com/ihpwhath/XboxShareCap/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v6.3.0-FCEE0A?style=flat-square&logo=github&logoColor=000)](https://github.com/ihpwhath/XboxShareCap/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-LTSC%20%2F%20x64-00F0FF?style=flat-square&logo=windows11&logoColor=000)](#快速上手)
 [![Engine](https://img.shields.io/badge/GPU-Direct2D%20%2B%20DirectComposition-FF344E?style=flat-square)](#核心特性)
-[![Size](https://img.shields.io/badge/Single%20EXE-1.6%20MB%20Offline-180A10?style=flat-square)](#快速上手)
+[![Size](https://img.shields.io/badge/Single%20EXE-0.68%20MB%20Offline-180A10?style=flat-square)](#快速上手)
 [![License](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
 
 <br />
@@ -18,7 +18,7 @@
 
 <br />
 
-<img src="docs/preview_v6_2077.png" alt="XboxShareCap v6.2 Night City 2077 UI 预览" width="100%" />
+<img src="docs/preview_v6_2077.png" alt="XboxShareCap v6.3 Night City 2077 UI 预览" width="100%" />
 
 </div>
 
@@ -47,9 +47,11 @@
   - 专为手柄打造的悬浮双栏浏览器，根目录内置合并版 **`开始菜单`**（自动汇总所有用户与当前用户的快捷方式）、合并版 **`桌面`**、下载、文档及全部本地磁盘。
   - **真实 `.lnk` / `.exe` / `.url` 彩色图标 GPU 渲染**：通过系统 `SHGetFileInfoW` 按需提取高清图标并缓存到 Direct2D GPU 位图，快速滚动依然丝滑。
 
-- **🛡️ 四层原生前台手柄焦点隔离（v6.2 全新升级）**
-  - **所有前置页面全覆盖**：无论是 **Kiroshi 浮层**、**PadCommander 双栏文件管理** 还是处于前台的 **Cyberdeck 设置面板**，均支持手柄直接操控并彻底隔离后台。
-  - **OS 原生四重仲裁（零挂起、零注入、不碰反作弊）**：`WS_EX_APPWINDOW` 真实前台身份 + `<1ms` 防 Steam 西瓜键抢焦点守护 + Windows 内核前台 `RawInput` 接管（切断 `RIDEV_EXINPUTSINK` 后台通道）+ `GameInputSvc` 前台独占策略 + `DirectInput8` `DISCL_EXCLUSIVE | DISCL_FOREGROUND` 前台独占锁 + 关闭界面按键松开防穿透保护。后台游戏与 **Steam 大屏幕模式** 在本软件前置时均不再误响应手柄。
+- **🛡️ 模态冻结隔离（v6.3）**
+  - **为什么不用焦点隔离**：大多数游戏用 XInput 读手柄，而 XInput 没有前台独占模式，后台照样能轮询到手柄输入；靠抢焦点、RawInput、GameInput、DirectInput 都拦不住（v6.2 已实测无效）。
+  - **浮层打开即冻结游戏**：按下西瓜键呼出 **Kiroshi 浮层** 或打开 **PadCommander 双栏文件管理** 时，前台游戏进程会被挂起冻结，手柄输入只作用于浮层；关闭浮层后自动恢复游戏。零注入、零驱动，仍是绿色单文件。冻结期间游戏画面与声音会停住，联机游戏冻久了可能掉线；以管理员权限运行或带强反作弊保护的游戏可能拒绝冻结，此时浮层照常打开但游戏不会被拦住。
+  - **防冻死保护**：冻结时会在 `%TEMP%` 写一份恢复记录；若本软件崩溃或被强杀，下次启动会自动把游戏恢复（恢复前会核对进程创建时间与文件名，不会误恢复别的进程）。正常退出、关机、睡眠唤醒也会自动恢复。
+  - **动画更顺**：游戏冻结后不再抢 GPU/CPU，浮层动画更流畅；同时把 v6.2 每 16ms 在界面线程跑的隔离维护降到约 4Hz，不再卡住动画帧。
   - **真静默开机自启动**：三重自启保障（`HKCU\Run` + `StartupApproved` 自动解锁 + 启动文件夹快捷方式回退 + 管理员权限自动注册登录计划任务），开机静默驻留托盘不弹窗；移动 `.exe` 位置自动自愈路径。
 
 ---
@@ -60,9 +62,9 @@
 2. 双击运行，首次启动自动打开 **Cyberdeck 设置面板**：可按需开启 **长按分享键录屏**、**开机自动启动**、**灵动岛提示**、**手柄触觉反馈**，完成后点击「隐藏到托盘」即可常驻后台。
 3. 截图与录屏通过触发 **NVIDIA App / GeForce Experience** 游戏内覆盖层快捷键实现（默认 `Alt+F1` 截图、`Alt+F9` 录屏），请确保 NVIDIA 覆盖层处于开启状态。
 
-> **v6.2.0 文件校验（Personal Xbox Icon Edition）**
-> - 文件大小：`1,633,280 bytes`（约 `1.56 MiB`）
-> - `SHA-256`：`281a62f9faa208d01437f94cbc31016292e83afcc32ceb63b8ae29714d46a20a`
+> **v6.3.0 文件校验（Personal Xbox Icon Edition）**
+> - 文件大小：`709,632 bytes`（约 `0.68 MiB`）
+> - `SHA-256`：`5346c4aad3607a5c0d1030f00a56aeb48c62d06ca62f9e7b79beb37e50bd93d6`
 
 ---
 

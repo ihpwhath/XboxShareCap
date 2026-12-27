@@ -37,6 +37,14 @@ bool                 g_watchdogActive      = false;
 HWND                 g_prevGameWnd         = nullptr;
 bool                 g_suppressFocusReturn = false;
 
+// Foreground game suspended while a floating surface is open (v6.3 modal freeze).
+// XInput has no foreground-exclusive mode, so games keep polling the pad in the
+// background no matter who owns focus; freezing the process is the only
+// injection-free, driver-free way to truly block pad input from reaching it.
+HANDLE               g_suspendedProc       = nullptr;
+int                  g_resumeRetryCount    = 0;
+ULONGLONG            g_lastShieldMaintainMs = 0;
+
 // Live NVIDIA recording toggle tracker (synced across Share key, Overlay, Dynamic Island & Tray)
 bool                 g_isRecording         = false;
 ULONGLONG            g_recStartMs          = 0;
@@ -231,6 +239,224 @@ ForegroundTargetInfo CaptureForegroundTarget() {
     return info;
 }
 
+// ============================================================================
+// Modal game freeze (v6.3)
+//
+// Why: most games read the pad through XInput, which has no foreground /
+// exclusive mode at all. RawInput foreground registration, GameInput focus
+// policy and DirectInput exclusive acquire (the v6.2 "shield") therefore
+// cannot stop a background game from seeing pad input. Suspending the
+// foreground process while the overlay / file manager is open can, without
+// injecting into the game or installing a driver. It also stops the game
+// from eating GPU/CPU while the overlay animates, which keeps the overlay
+// animation smooth under heavy game load.
+//
+// Safety: the suspended PID + process creation time + exe name are written
+// to a recovery file in %TEMP% right after suspending. If this worker
+// crashes or is killed while a game is frozen, the next launch resumes it
+// (creation time + exe name are re-verified first, so a reused PID is never
+// resumed by mistake). Clean exit, system sleep/shutdown and overlay close
+// all resume immediately / after a short button-release guard delay.
+// ============================================================================
+
+using NtSuspendResumeFn = LONG(NTAPI*)(HANDLE);
+
+NtSuspendResumeFn GetNtSuspendFn() {
+    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    if (!hNtdll) return nullptr;
+    return reinterpret_cast<NtSuspendResumeFn>(
+        reinterpret_cast<void*>(GetProcAddress(hNtdll, "NtSuspendProcess")));
+}
+
+NtSuspendResumeFn GetNtResumeFn() {
+    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    if (!hNtdll) return nullptr;
+    return reinterpret_cast<NtSuspendResumeFn>(
+        reinterpret_cast<void*>(GetProcAddress(hNtdll, "NtResumeProcess")));
+}
+
+std::wstring SuspendedRecoveryPath() {
+    wchar_t buf[MAX_PATH]{};
+    DWORD len = GetTempPathW(static_cast<DWORD>(std::size(buf)), buf);
+    std::wstring dir = (len > 0 && len < std::size(buf)) ? std::wstring(buf, len) : std::wstring(L".\\");
+    return dir + L"XboxShareCap_suspended.txt";
+}
+
+ULONGLONG ProcessCreationQuad(HANDLE hProc) {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(hProc, &created, &exited, &kernel, &user)) return 0;
+    ULARGE_INTEGER q{};
+    q.LowPart  = created.dwLowDateTime;
+    q.HighPart = created.dwHighDateTime;
+    return q.QuadPart;
+}
+
+void WriteSuspendedRecoveryFile(DWORD pid, ULONGLONG creationQuad, const std::wstring& exeName) {
+    wchar_t text[1024]{};
+    int chars = swprintf(text, std::size(text), L"%lu\n%llu\n%s\n",
+                         static_cast<unsigned long>(pid),
+                         static_cast<unsigned long long>(creationQuad),
+                         exeName.c_str());
+    if (chars <= 0) return;
+    HANDLE hFile = CreateFileW(SuspendedRecoveryPath().c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(hFile, text, static_cast<DWORD>(chars * sizeof(wchar_t)), &written, nullptr);
+    CloseHandle(hFile);
+}
+
+void ClearSuspendedRecoveryFile() {
+    DeleteFileW(SuspendedRecoveryPath().c_str());
+}
+
+// Freeze the current foreground app (the game) until ResumeSuspendedGame().
+// Returns true when a process is frozen (or already was). hadTarget reports
+// whether there was a freezable foreground app at all, so callers can tell
+// "nothing to freeze" (desktop / own window) from "freeze was refused"
+// (elevated or anti-cheat-protected game).
+bool SuspendForegroundGame(bool* hadTarget = nullptr) {
+    if (hadTarget) *hadTarget = false;
+    if (g_hHostWnd) KillTimer(g_hHostWnd, TIMER_RESUME_GAME);
+    if (g_suspendedProc) {
+        if (hadTarget) *hadTarget = true;
+        return true;
+    }
+
+    ForegroundTargetInfo target = CaptureForegroundTarget();
+    if (target.pid == 0 || !target.killable) return false;
+    if (_wcsicmp(target.exeName.c_str(), L"XboxShareCap.exe") == 0) return false;
+    if (hadTarget) *hadTarget = true;
+
+    HANDLE hProc = OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
+                               FALSE, target.pid);
+    if (!hProc) return false;
+
+    // Re-verify identity on the opened handle (guards against PID reuse
+    // between capturing the foreground window and opening the process).
+    std::wstring exeNow = QueryProcessExeName(target.pid);
+    if (!exeNow.empty() && !target.exeName.empty() &&
+        _wcsicmp(exeNow.c_str(), target.exeName.c_str()) != 0) {
+        CloseHandle(hProc);
+        return false;
+    }
+    if (IsProtectedSystemProcess(exeNow)) {
+        CloseHandle(hProc);
+        return false;
+    }
+
+    auto ntSuspend = GetNtSuspendFn();
+    if (!ntSuspend || ntSuspend(hProc) < 0) {
+        CloseHandle(hProc);
+        return false;
+    }
+
+    g_suspendedProc    = hProc;
+    g_resumeRetryCount = 0;
+    WriteSuspendedRecoveryFile(target.pid, ProcessCreationQuad(hProc), target.exeName);
+    return true;
+}
+
+void ResumeSuspendedGame() {
+    if (g_hHostWnd) KillTimer(g_hHostWnd, TIMER_RESUME_GAME);
+    if (!g_suspendedProc) return;
+
+    DWORD exitCode = STILL_ACTIVE;
+    bool exited = GetExitCodeProcess(g_suspendedProc, &exitCode) && exitCode != STILL_ACTIVE;
+
+    auto ntResume = GetNtResumeFn();
+    bool ok = exited || (ntResume && ntResume(g_suspendedProc) >= 0);
+    if (ok) {
+        CloseHandle(g_suspendedProc);
+        g_suspendedProc    = nullptr;
+        g_resumeRetryCount = 0;
+        ClearSuspendedRecoveryFile();
+        return;
+    }
+
+    // Resume was refused (should not happen after a successful suspend).
+    // Retry a few times, then keep the recovery file so the next launch
+    // resumes the game instead of leaving it frozen forever.
+    if (++g_resumeRetryCount <= 5 && g_hHostWnd) {
+        SetTimer(g_hHostWnd, TIMER_RESUME_GAME, 1000, nullptr);
+    } else {
+        CloseHandle(g_suspendedProc);
+        g_suspendedProc = nullptr;
+    }
+}
+
+// Resume shortly after the floating surface closes. The delay covers the
+// overlay -> file-manager transition (which must stay frozen) and gives the
+// user a moment to release the pad buttons so the closing press does not
+// bleed into the game the instant it unfreezes.
+void ScheduleResumeSuspendedGame() {
+    if (!g_suspendedProc) return;
+    if (g_overlay.IsWindowShown() || g_commander.IsWindowShown()) return;
+    if (g_hHostWnd) {
+        SetTimer(g_hHostWnd, TIMER_RESUME_GAME, 150, nullptr);
+    } else {
+        ResumeSuspendedGame();
+    }
+}
+
+// If a previous run died while a game was frozen, unfreeze it now.
+void RecoverSuspendedGameFromPreviousRun() {
+    std::wstring path = SuspendedRecoveryPath();
+    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return;
+
+    wchar_t buf[1024]{};
+    DWORD bytesRead = 0;
+    BOOL readOk = ReadFile(hFile, buf, static_cast<DWORD>(sizeof(buf) - sizeof(wchar_t)),
+                           &bytesRead, nullptr);
+    CloseHandle(hFile);
+    if (!readOk || bytesRead == 0) {
+        ClearSuspendedRecoveryFile();
+        return;
+    }
+    buf[bytesRead / sizeof(wchar_t)] = L'\0';
+
+    unsigned long pid = 0;
+    unsigned long long creationQuad = 0;
+    wchar_t exeName[512]{};
+    if (swscanf(buf, L"%lu\n%llu\n%511[^\n]", &pid, &creationQuad, exeName) < 2 ||
+        pid == 0 || pid == GetCurrentProcessId()) {
+        ClearSuspendedRecoveryFile();
+        return;
+    }
+
+    HANDLE hProc = OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
+                               FALSE, static_cast<DWORD>(pid));
+    if (!hProc) {
+        ClearSuspendedRecoveryFile(); // Process is gone; nothing left frozen.
+        return;
+    }
+
+    bool identityOk = true;
+    if (creationQuad != 0) {
+        ULONGLONG nowQuad = ProcessCreationQuad(hProc);
+        if (nowQuad != 0 && nowQuad != creationQuad) identityOk = false;
+    }
+    if (identityOk && exeName[0] != L'\0') {
+        std::wstring exeNow = QueryProcessExeName(static_cast<DWORD>(pid));
+        if (!exeNow.empty() && _wcsicmp(exeNow.c_str(), exeName) != 0) identityOk = false;
+        if (IsProtectedSystemProcess(exeNow)) identityOk = false;
+    }
+
+    if (!identityOk) {
+        CloseHandle(hProc);
+        ClearSuspendedRecoveryFile();
+        return;
+    }
+
+    auto ntResume = GetNtResumeFn();
+    if (ntResume && ntResume(hProc) >= 0) {
+        ClearSuspendedRecoveryFile();
+    }
+    CloseHandle(hProc);
+}
+
 void UpdateTimersForCurrentState();
 
 HWND GetDesiredShieldWindow() {
@@ -309,6 +535,9 @@ void OnFloatingSurfaceClosed() {
     // Release exclusive controller locks BEFORE activating the game/Steam window so its
     // WM_ACTIVATE(WA_ACTIVE) handler sees the controller immediately free!
     g_input.SetForegroundShield(nullptr);
+    // Unfreeze the game shortly after close (covers overlay -> file-manager
+    // transitions and pad button-release bleed-through).
+    ScheduleResumeSuspendedGame();
     MaybeRestorePreviousForeground();
     SyncForegroundShield();
     UpdateTimersForCurrentState();
@@ -409,6 +638,7 @@ void TriggerSystemHibernate() {
 
 void TriggerSystemShutdown() {
     g_suppressFocusReturn = true;
+    ResumeSuspendedGame(); // Let the game close cleanly during shutdown.
     g_backdrop.HideImmediate();
     g_input.StopHaptics();
     g_toast.Dismiss();
@@ -573,6 +803,10 @@ void OpenFileManager() {
     if (!fromOverlay) {
         RememberPreviousForegroundIfExternal();
     }
+    // Freeze the foreground game while the file manager is up (no-op when
+    // coming from the overlay, which already froze it; also cancels any
+    // pending resume from the overlay closing).
+    SuspendForegroundGame();
 
     g_toast.SetSuppressedByOverlay(true);
     g_input.ResetOverlayNavState();
@@ -604,6 +838,10 @@ void ToggleOverlay() {
         g_input.ResetOverlayNavState();
         g_escWasDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
         g_overlay.SetForegroundTarget(CaptureForegroundTarget());
+        // Freeze the game before the overlay takes focus: this is what
+        // actually blocks pad input from reaching it (XInput cannot be
+        // fenced off by focus), and it frees GPU/CPU for overlay animation.
+        SuspendForegroundGame();
         g_overlay.SetRecordingState(g_isRecording, g_recStartMs);
         g_toast.SetSuppressedByOverlay(true);
         PlayHapticIfEnabled(HapticCue::Tick);
@@ -615,6 +853,7 @@ void ToggleOverlay() {
 
 void RequestCleanExit() {
     g_suppressFocusReturn = true;
+    ResumeSuspendedGame();
     g_input.SetForegroundShield(nullptr);
     g_input.StopHaptics();
     g_toast.Dismiss();
@@ -841,6 +1080,15 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     }
                     return 0;
 
+                case TIMER_RESUME_GAME:
+                    KillTimer(hwnd, TIMER_RESUME_GAME);
+                    // A floating surface may have reopened since this was
+                    // scheduled; only unfreeze when nothing modal is up.
+                    if (!g_overlay.IsWindowShown() && !g_commander.IsWindowShown()) {
+                        ResumeSuspendedGame();
+                    }
+                    return 0;
+
                 case TIMER_SHOT_SAVED:
                     KillTimer(hwnd, TIMER_SHOT_SAVED);
                     if (g_cfg.showNotifications) {
@@ -868,9 +1116,19 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 }
 
                 case TIMER_OVERLAY_POLL: {
-                    EnforceModalForegroundIfNeeded();
-                    SyncForegroundShield();
-                    g_input.MaintainForegroundShield();
+                    // Focus/shield maintenance is throttled to ~4Hz: running
+                    // it every 16ms on the UI thread (GameInput reads,
+                    // DirectInput Poll/Acquire retries, foreground fights)
+                    // starved the vsync animation frames and made the
+                    // overlay stutter under game load in v6.2. Pad polling
+                    // below stays at 16ms; it is cheap XInput reads only.
+                    const ULONGLONG nowMs = GetTickCount64();
+                    if (nowMs - g_lastShieldMaintainMs >= 250) {
+                        g_lastShieldMaintainMs = nowMs;
+                        EnforceModalForegroundIfNeeded();
+                        SyncForegroundShield();
+                        g_input.MaintainForegroundShield();
+                    }
 
                     if (g_input.GetShieldHwnd() == nullptr) {
                         KillTimer(hwnd, TIMER_OVERLAY_POLL);
@@ -994,6 +1252,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case IDM_TRAY_SHUTDOWN:
                     g_suppressFocusReturn = false;
                     g_input.ResetOverlayNavState();
+                    SuspendForegroundGame();
                     g_toast.SetSuppressedByOverlay(true);
                     g_overlay.ShowShutdownConfirm();
                     g_backdrop.ShowOnMonitor(g_overlay.GetActiveMonitor(), g_overlay.GetHwnd());
@@ -1026,6 +1285,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_ENDSESSION:
             if (wParam) {
                 g_suppressFocusReturn = true;
+                ResumeSuspendedGame();
                 g_input.SetForegroundShield(nullptr);
                 g_input.StopHaptics();
                 g_toast.Dismiss();
@@ -1060,6 +1320,10 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
         CloseHandle(hWorkerMutex);
         return 0;
     }
+
+    // If a previous run died while a game was frozen by the overlay,
+    // unfreeze it before doing anything else.
+    RecoverSuspendedGameFromPreviousRun();
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     GpuEngine::Instance().Initialize();
@@ -1233,6 +1497,7 @@ int RunWorker(bool startMinimized, bool recoveredFromCrash, bool hasWatchdog) {
         DispatchMessageW(&msg);
     }
 
+    ResumeSuspendedGame();
     g_toast.Destroy();
     g_commander.Destroy();
     g_overlay.Destroy();

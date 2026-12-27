@@ -159,6 +159,15 @@ void InputManager::MaintainForegroundShield() {
         return;
     }
 
+    // Throttle to ~5Hz. This runs on the UI thread; calling it every 16ms
+    // (GameInput reading + DirectInput Poll/Acquire retries per device)
+    // blocked vsync animation frames and made the overlay stutter in v6.2.
+    // The shield itself is set up once in SetForegroundShield; this is only
+    // a keep-alive, so a few times per second is plenty.
+    const ULONGLONG nowMs = GetTickCount64();
+    if (nowMs - m_lastMaintainMs < 200) return;
+    m_lastMaintainMs = nowMs;
+
     // Actively consume GameInput foreground stream so GameInputSvc enforces foreground exclusivity
     if (m_gameInputActive && m_gameInput) {
         IGameInputReading* reading = nullptr;

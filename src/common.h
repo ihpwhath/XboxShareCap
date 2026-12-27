@@ -21,7 +21,7 @@
 // Application identity
 inline constexpr wchar_t APP_NAME[]         = L"XboxShareCap";
 inline constexpr wchar_t APP_TITLE[]        = L"XboxShareCap";
-inline constexpr wchar_t APP_VERSION[]      = L"6.2.0";
+inline constexpr wchar_t APP_VERSION[]      = L"6.3.0";
 inline constexpr wchar_t WATCHDOG_MUTEX[]   = L"Local\\XboxShareCap_Watchdog_SingleInstance_v1";
 inline constexpr wchar_t WORKER_MUTEX[]     = L"Local\\XboxShareCap_Worker_SingleInstance_v1";
 inline constexpr wchar_t SHOW_UI_MSG_NAME[] = L"XboxShareCap_ShowSettingsWindow_v1";
@@ -57,6 +57,7 @@ enum AppTimers : UINT_PTR {
     TIMER_CONN_DEBOUNCE   = 1018,
     TIMER_TRAY_RETRY      = 1019,
     TIMER_FOCUS_GUARD     = 1020,
+    TIMER_RESUME_GAME     = 1021, // Delayed resume of the suspended foreground game after overlay closes
 };
 
 enum OverlayNavKey : int {

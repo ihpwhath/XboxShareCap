@@ -96,6 +96,7 @@ private:
 
     HWND    m_hwnd       = nullptr;
     HWND    m_shieldHwnd = nullptr;
+    ULONGLONG m_lastMaintainMs = 0; // Throttles MaintainForegroundShield (see .cpp)
 
     // GameInput backend
     HMODULE                m_hGameInputDll    = nullptr;

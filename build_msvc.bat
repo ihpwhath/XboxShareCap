@@ -1,5 +1,5 @@
 @echo off
-REM Build XboxShareCap.exe v6.2 on Windows using Visual Studio (x64 Native Tools Command Prompt)
+REM Build XboxShareCap.exe v6.3 on Windows using Visual Studio (x64 Native Tools Command Prompt)
 rc /nologo /I res /fo res\app.res res\app.rc
 if errorlevel 1 exit /b 1
 
