@@ -4,8 +4,8 @@
 101 ICON "app.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 6,3,4,0
- PRODUCTVERSION 6,3,4,0
+ FILEVERSION 6,3,5,0
+ PRODUCTVERSION 6,3,5,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -17,11 +17,11 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "FileDescription",  "Xbox Share Button Capture Utility (Windows 11 LTSC)"
-            VALUE "FileVersion",      "6.3.4.0"
+            VALUE "FileVersion",      "6.3.5.0"
             VALUE "InternalName",     "XboxShareCap"
             VALUE "OriginalFilename", "XboxShareCap.exe"
             VALUE "ProductName",      "XboxShareCap"
-            VALUE "ProductVersion",   "6.3.4.0"
+            VALUE "ProductVersion",   "6.3.5.0"
         END
     END
     BLOCK "VarFileInfo"

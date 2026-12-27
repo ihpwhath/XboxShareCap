@@ -21,7 +21,7 @@
 // Application identity
 inline constexpr wchar_t APP_NAME[]         = L"XboxShareCap";
 inline constexpr wchar_t APP_TITLE[]        = L"XboxShareCap";
-inline constexpr wchar_t APP_VERSION[]      = L"6.3.4";
+inline constexpr wchar_t APP_VERSION[]      = L"6.3.5";
 inline constexpr wchar_t WATCHDOG_MUTEX[]   = L"Local\\XboxShareCap_Watchdog_SingleInstance_v1";
 inline constexpr wchar_t WORKER_MUTEX[]     = L"Local\\XboxShareCap_Worker_SingleInstance_v1";
 inline constexpr wchar_t SHOW_UI_MSG_NAME[] = L"XboxShareCap_ShowSettingsWindow_v1";

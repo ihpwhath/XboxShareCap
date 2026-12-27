@@ -1292,12 +1292,5 @@ void OverlayWindow::Render() {
         }
     }
 
-    if (!m_freezeStatus.empty()) {
-        dc->SetTransform(D2D1::Matrix3x2F::Identity());
-        Gfx::DrawTextStr(dc, m_surf, m_freezeStatus, m_fmtMicro,
-                         S(OV_PAD) + S(10.0f), S(OV_PAD) + S(OV_PANEL_H) - S(20.0f),
-                         S(OV_PANEL_W) - S(20.0f), S(16.0f),
-                         Theme::WithAlpha(Theme::CyberYellow, alpha));
-    }
     m_surf.EndDraw();
 }
