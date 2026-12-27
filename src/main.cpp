@@ -44,6 +44,7 @@ bool                 g_suppressFocusReturn = false;
 HANDLE               g_suspendedProc       = nullptr;
 int                  g_resumeRetryCount    = 0;
 ULONGLONG            g_lastShieldMaintainMs = 0;
+bool                 g_deferShieldTeardown  = false; // Shield release deferred past close animation
 
 // Live NVIDIA recording toggle tracker (synced across Share key, Overlay, Dynamic Island & Tray)
 bool                 g_isRecording         = false;
@@ -492,6 +493,17 @@ HWND GetDesiredShieldWindow() {
 
 void SyncForegroundShield(bool force = false) {
     HWND desired = GetDesiredShieldWindow();
+    if (g_deferShieldTeardown && !force) {
+        if (desired != nullptr && desired == g_input.GetShieldHwnd()) {
+            // Reopened the same surface before teardown ran: keep shield.
+            g_deferShieldTeardown = false;
+            if (g_hHostWnd) KillTimer(g_hHostWnd, TIMER_SHIELD_DEFER);
+            return;
+        }
+        if (desired == nullptr) return; // Teardown timer will release it.
+        // A different surface wants the shield: fall through and switch.
+        g_deferShieldTeardown = false;
+    }
     if (desired != g_input.GetShieldHwnd()) {
         // Entrance-animation guard: setting the shield up (RawInput
         // re-register, GameInput policy, DirectInput enumerate/acquire)
@@ -578,19 +590,24 @@ void OnFloatingSurfaceClosed() {
     if (g_overlay.IsWindowShown() || g_commander.IsWindowShown()) return;
     g_backdrop.Hide();
     g_toast.SetSuppressedByOverlay(false);
-    // Release exclusive controller locks BEFORE activating the game/Steam window so its
-    // WM_ACTIVATE(WA_ACTIVE) handler sees the controller immediately free!
-    g_input.SetForegroundShield(nullptr);
-    // Unfreeze the game shortly after close (covers overlay -> file-manager
-    // transitions and pad button-release bleed-through). Foreground restore
-    // must wait until after the resume: restoring focus to a still-frozen
-    // game deadlocks the UI thread (see EnforceModalForegroundIfNeeded).
+    // Defer shield teardown (RawInput re-register, GameInput policy,
+    // DirectInput unacquire) and foreground restore until the close /
+    // backdrop fade animation has finished: doing them synchronously in
+    // FinishHide stalled the last animation frames (close stutter).
+    // Order is preserved in the timer: shield release first, then focus
+    // restore, so the game still sees the controller free on activation.
+    // Foreground restore must also wait until after the game resume:
+    // restoring focus to a still-frozen game deadlocks the UI thread
+    // (see EnforceModalForegroundIfNeeded).
     if (g_suspendedProc) {
         ScheduleResumeSuspendedGame();
-    } else {
+    }
+    if (g_input.GetShieldHwnd() != nullptr && g_hHostWnd) {
+        g_deferShieldTeardown = true;
+        SetTimer(g_hHostWnd, TIMER_SHIELD_DEFER, 400, nullptr);
+    } else if (!g_suspendedProc) {
         MaybeRestorePreviousForeground();
     }
-    SyncForegroundShield();
     UpdateTimersForCurrentState();
 }
 
@@ -1182,7 +1199,10 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     // overlay stutter under game load in v6.2. Pad polling
                     // below stays at 16ms; it is cheap XInput reads only.
                     const ULONGLONG nowMs = GetTickCount64();
-                    if (nowMs - g_lastShieldMaintainMs >= 250) {
+                    const bool closingNow =
+                        (g_overlay.IsWindowShown() && !g_overlay.IsVisible()) ||
+                        (g_commander.IsWindowShown() && !g_commander.IsVisible());
+                    if (!closingNow && nowMs - g_lastShieldMaintainMs >= 250) {
                         g_lastShieldMaintainMs = nowMs;
                         EnforceModalForegroundIfNeeded();
                         SyncForegroundShield();
@@ -1229,10 +1249,18 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     return 0;
                 }
 
-                case TIMER_SHIELD_DEFER:
+                case TIMER_SHIELD_DEFER: {
                     KillTimer(hwnd, TIMER_SHIELD_DEFER);
+                    const bool wasTeardown = g_deferShieldTeardown;
+                    g_deferShieldTeardown = false;
                     SyncForegroundShield(true);
+                    if (wasTeardown && !g_suspendedProc &&
+                        !g_overlay.IsWindowShown() && !g_commander.IsWindowShown()) {
+                        MaybeRestorePreviousForeground();
+                    }
+                    UpdateTimersForCurrentState();
                     return 0;
+                }
 
                 case TIMER_OVERLAY_SHOT:
                     KillTimer(hwnd, TIMER_OVERLAY_SHOT);
