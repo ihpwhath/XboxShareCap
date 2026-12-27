@@ -45,7 +45,8 @@ HANDLE               g_suspendedProc       = nullptr;
 int                  g_resumeRetryCount    = 0;
 ULONGLONG            g_lastShieldMaintainMs = 0;
 bool                 g_deferShieldTeardown  = false; // Shield release deferred past close animation
-std::wstring         g_freezeStatus; // Last freeze result, shown on overlay (diagnostics)
+std::wstring         g_freezeStatus; // Last freeze result (diagnostics)
+std::atomic<ULONGLONG> g_uiHeartbeatMs{0}; // UI thread liveness for freeze watchdog
 
 // Live NVIDIA recording toggle tracker (synced across Share key, Overlay, Dynamic Island & Tray)
 bool                 g_isRecording         = false;
@@ -374,6 +375,26 @@ bool SuspendCapturedGame(const ForegroundTargetInfo& captured, bool* hadTarget =
 
     g_suspendedProc    = hProc;
     g_resumeRetryCount = 0;
+    g_uiHeartbeatMs.store(GetTickCount64());
+    static std::atomic<bool> watchdogStarted{false};
+    if (!watchdogStarted.exchange(true)) {
+        std::thread([]() {
+            HANDLE lastRescued = nullptr;
+            for (;;) {
+                Sleep(500);
+                HANDLE h = g_suspendedProc;
+                if (!h || h == lastRescued) continue;
+                const ULONGLONG hb = g_uiHeartbeatMs.load();
+                if (hb != 0 && GetTickCount64() - hb > 4000) {
+                    // UI thread has not ticked for 4s while a game is
+                    // frozen: it is deadlocked. Resume the game here;
+                    // the UI thread's own resume path stays harmless.
+                    if (auto fn = GetNtResumeFn()) fn(h);
+                    lastRescued = h;
+                }
+            }
+        }).detach();
+    }
     WriteSuspendedRecoveryFile(target.pid, ProcessCreationQuad(hProc), target.exeName);
     return true;
 }
@@ -1200,6 +1221,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     // overlay stutter under game load in v6.2. Pad polling
                     // below stays at 16ms; it is cheap XInput reads only.
                     const ULONGLONG nowMs = GetTickCount64();
+                    g_uiHeartbeatMs.store(nowMs);
                     const bool closingNow =
                         (g_overlay.IsWindowShown() && !g_overlay.IsVisible()) ||
                         (g_commander.IsWindowShown() && !g_commander.IsVisible());
