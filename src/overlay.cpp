@@ -230,8 +230,8 @@ void OverlayWindow::ShowInternal(Mode startMode) {
     const bool wasClosing = m_closing;
     if (!m_visible) {
         PositionOnActiveMonitor();
-        m_openSpring.Snap(0.0f);
-        m_openSpring.velocity = 2.0f;
+        m_openSpring.Snap(1.0f); // v6.3.7 static frame; DComp animates enter
+        m_openSpring.velocity = 0.0f;
     }
 
     m_visible     = true;
@@ -263,8 +263,12 @@ void OverlayWindow::ShowInternal(Mode startMode) {
     for (int i = 0; i < ACT_COUNT; ++i) m_tileFocus[i].Snap(i == m_selected ? 1.0f : 0.0f);
     for (int i = 0; i < PWR_COUNT; ++i) m_powerFocus[i].Snap(i == m_powerSel ? 1.0f : 0.0f);
 
+    m_openSpring.Snap(1.0f);
     Render();
     ShowWindow(m_hwnd, SW_SHOW);
+    m_compAnimActive = m_surf.AnimateEnterExit(true, m_surf.Width() * 0.5f,
+                                               m_surf.Height() * 0.5f, -S(14.0f));
+    m_compAnimEndMs = GetTickCount64() + 280;
     ForceForegroundWindow(m_hwnd);
     if (!wasClosing) {
         SetTimer(m_hwnd, TIMER_OVERLAY_CLOCK, 1000, nullptr);
@@ -284,7 +288,12 @@ void OverlayWindow::Hide() {
     }
     m_closing           = true;
     m_closeStartMs      = GetTickCount64();
-    m_openSpring.target = 0.0f;
+    m_openSpring.Snap(1.0f);
+    Render(); // one static frame, then compositor drives the exit
+    m_compAnimActive = m_surf.AnimateEnterExit(false, m_surf.Width() * 0.5f,
+                                               m_surf.Height() * 0.5f, -S(14.0f));
+    m_compAnimEndMs = GetTickCount64() + 180;
+    if (!m_compAnimActive) m_openSpring.target = 0.0f; // fallback spring path
     SetAnimating(true);
 }
 
@@ -306,6 +315,8 @@ void OverlayWindow::FinishHide() {
     m_downIdx     = -1;
     m_volHover    = false;
     m_volDragging = false;
+    m_compAnimActive = false;
+    m_surf.ResetVisualTransform();
     ShowWindow(m_hwnd, SW_HIDE);
     if (m_cb.onClosed) m_cb.onClosed();
 }
@@ -319,6 +330,21 @@ void OverlayWindow::StepAnimation() {
     const float dt = m_clock.Tick();
     bool moving = false;
 
+    if (m_closing && m_compAnimActive) {
+        if (GetTickCount64() < m_compAnimEndMs) return; // DWM interpolates; no redraw
+        m_compAnimActive = false;
+        m_surf.ResetVisualTransform();
+        const bool padHeld = (m_cb.areGamepadButtonsDown && m_cb.areGamepadButtonsDown());
+        if (padHeld && (GetTickCount64() - m_closeStartMs < 420)) return;
+        FinishHide();
+        return;
+    }
+    if (!m_closing && m_compAnimActive) {
+        if (GetTickCount64() < m_compAnimEndMs) return;
+        m_compAnimActive = false;
+        m_surf.ResetVisualTransform();
+        Render();
+    }
     if (m_closing) {
         moving |= m_openSpring.Step(dt, 0.16f, 0.96f);
         if (m_openSpring.value <= 0.02f) {
@@ -332,7 +358,7 @@ void OverlayWindow::StepAnimation() {
             return;
         }
     } else {
-        moving |= m_openSpring.Step(dt, 0.27f, 0.78f);
+        m_openSpring.Snap(1.0f);
     }
 
     moving |= m_selSpring.Step(dt, 0.17f, 0.78f);

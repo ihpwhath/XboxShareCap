@@ -143,6 +143,8 @@ private:
     bool                 m_animating    = false;
     ULONGLONG            m_showTickMs   = 0;
     ULONGLONG            m_closeStartMs = 0;
+    ULONGLONG            m_compAnimEndMs = 0; // v6.3.7 DComp enter/exit end tick
+    bool                 m_compAnimActive = false;
 
     bool                 m_isRecording = false;
     ULONGLONG            m_recStartMs  = 0;

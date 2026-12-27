@@ -6,7 +6,7 @@
 
 *单文件 `0.68 MB` · 纯原生 C++20 / Direct2D 144Hz GPU 渲染 · 100% 离线零遥测 · 绿色免安装*
 
-[![Release](https://img.shields.io/badge/Release-v6.3.6-FCEE0A?style=flat-square&logo=github&logoColor=000)](https://github.com/ihpwhath/XboxShareCap/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v6.3.7-FCEE0A?style=flat-square&logo=github&logoColor=000)](https://github.com/ihpwhath/XboxShareCap/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-LTSC%20%2F%20x64-00F0FF?style=flat-square&logo=windows11&logoColor=000)](#快速上手)
 [![Engine](https://img.shields.io/badge/GPU-Direct2D%20%2B%20DirectComposition-FF344E?style=flat-square)](#核心特性)
 [![Size](https://img.shields.io/badge/Single%20EXE-0.68%20MB%20Offline-180A10?style=flat-square)](#快速上手)
@@ -62,9 +62,9 @@
 2. 双击运行，首次启动自动打开 **Cyberdeck 设置面板**：可按需开启 **长按分享键录屏**、**开机自动启动**、**灵动岛提示**、**手柄触觉反馈**，完成后点击「隐藏到托盘」即可常驻后台。
 3. 截图与录屏通过触发 **NVIDIA App / GeForce Experience** 游戏内覆盖层快捷键实现（默认 `Alt+F1` 截图、`Alt+F9` 录屏），请确保 NVIDIA 覆盖层处于开启状态。
 
-> **v6.3.6 文件校验（Personal Xbox Icon Edition）**
+> **v6.3.7 文件校验（Personal Xbox Icon Edition）**
 > - 文件大小：`717,312 bytes`（约 `0.68 MiB`）
-> - `SHA-256`：`602a904a29e70d4d617249f02d3f3eb2d74d5ec6978b8c9aa6938b9a7b95efb8`
+> - `SHA-256`：`68df11339cc3bc8db579f61a16a66c2129bc9aeef36d691c1eb74bd33da39226`
 
 ---
 

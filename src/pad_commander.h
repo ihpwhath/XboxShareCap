@@ -157,6 +157,8 @@ private:
     bool                  m_modalShellBusy = false;
     ULONGLONG             m_showTickMs     = 0;
     ULONGLONG             m_closeStartMs   = 0;
+    ULONGLONG             m_compAnimEndMs = 0;
+    bool                  m_compAnimActive = false;
     std::wstring          m_initLeftDir;
     std::wstring          m_initRightDir;
 

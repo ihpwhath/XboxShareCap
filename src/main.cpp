@@ -41,7 +41,8 @@ bool                 g_suppressFocusReturn = false;
 // XInput has no foreground-exclusive mode, so games keep polling the pad in the
 // background no matter who owns focus; freezing the process is the only
 // injection-free, driver-free way to truly block pad input from reaching it.
-HANDLE               g_suspendedProc       = nullptr;
+std::atomic<HANDLE>  g_suspendedProc{nullptr}; // v6.3.7 exchange-claimed
+bool                 g_focusRestorePending = false;
 int                  g_resumeRetryCount    = 0;
 ULONGLONG            g_lastShieldMaintainMs = 0;
 bool                 g_deferShieldTeardown  = false; // Shield release deferred past close animation
@@ -325,7 +326,7 @@ void ClearSuspendedRecoveryFile() {
 bool SuspendCapturedGame(const ForegroundTargetInfo& captured, bool* hadTarget = nullptr) {
     if (hadTarget) *hadTarget = false;
     if (g_hHostWnd) KillTimer(g_hHostWnd, TIMER_RESUME_GAME);
-    if (g_suspendedProc) {
+    if (g_suspendedProc.load()) {
         if (hadTarget) *hadTarget = true;
         return true;
     }
@@ -373,24 +374,24 @@ bool SuspendCapturedGame(const ForegroundTargetInfo& captured, bool* hadTarget =
     }
     g_freezeStatus = L"FROZEN " + target.exeName + L" pid=" + std::to_wstring(target.pid);
 
-    g_suspendedProc    = hProc;
+    g_suspendedProc.store(hProc);
     g_resumeRetryCount = 0;
     g_uiHeartbeatMs.store(GetTickCount64());
     static std::atomic<bool> watchdogStarted{false};
     if (!watchdogStarted.exchange(true)) {
         std::thread([]() {
-            HANDLE lastRescued = nullptr;
             for (;;) {
                 Sleep(500);
-                HANDLE h = g_suspendedProc;
-                if (!h || h == lastRescued) continue;
+                if (!g_suspendedProc.load()) continue;
                 const ULONGLONG hb = g_uiHeartbeatMs.load();
                 if (hb != 0 && GetTickCount64() - hb > 4000) {
-                    // UI thread has not ticked for 4s while a game is
-                    // frozen: it is deadlocked. Resume the game here;
-                    // the UI thread's own resume path stays harmless.
+                    // Claim the handle atomically: whoever exchanges it
+                    // out owns resume+CloseHandle, UI thread sees null.
+                    HANDLE h = g_suspendedProc.exchange(nullptr);
+                    if (!h) continue;
                     if (auto fn = GetNtResumeFn()) fn(h);
-                    lastRescued = h;
+                    CloseHandle(h);
+                    ClearSuspendedRecoveryFile();
                 }
             }
         }).detach();
@@ -401,44 +402,26 @@ bool SuspendCapturedGame(const ForegroundTargetInfo& captured, bool* hadTarget =
 
 void ResumeSuspendedGame() {
     if (g_hHostWnd) KillTimer(g_hHostWnd, TIMER_RESUME_GAME);
-    if (!g_suspendedProc) return;
-
+    HANDLE h = g_suspendedProc.exchange(nullptr); // claim ownership
+    if (!h) return;
     DWORD exitCode = STILL_ACTIVE;
-    bool exited = GetExitCodeProcess(g_suspendedProc, &exitCode) && exitCode != STILL_ACTIVE;
-
+    bool exited = GetExitCodeProcess(h, &exitCode) && exitCode != STILL_ACTIVE;
     auto ntResume = GetNtResumeFn();
-    bool ok = exited || (ntResume && ntResume(g_suspendedProc) >= 0);
+    bool ok = exited || (ntResume && ntResume(h) >= 0);
     if (ok) {
-        CloseHandle(g_suspendedProc);
-        g_suspendedProc    = nullptr;
+        CloseHandle(h);
         g_resumeRetryCount = 0;
         ClearSuspendedRecoveryFile();
         return;
     }
-
-    // Resume was refused (should not happen after a successful suspend).
-    // Retry a few times, then keep the recovery file so the next launch
-    // resumes the game instead of leaving it frozen forever.
     if (++g_resumeRetryCount <= 5 && g_hHostWnd) {
-        SetTimer(g_hHostWnd, TIMER_RESUME_GAME, 1000, nullptr);
-    } else {
-        CloseHandle(g_suspendedProc);
-        g_suspendedProc = nullptr;
+        HANDLE expected = nullptr;
+        if (g_suspendedProc.compare_exchange_strong(expected, h)) {
+            SetTimer(g_hHostWnd, TIMER_RESUME_GAME, 1000, nullptr);
+            return;
+        }
     }
-}
-
-// Resume shortly after the floating surface closes. The delay covers the
-// overlay -> file-manager transition (which must stay frozen) and gives the
-// user a moment to release the pad buttons so the closing press does not
-// bleed into the game the instant it unfreezes.
-void ScheduleResumeSuspendedGame() {
-    if (!g_suspendedProc) return;
-    if (g_overlay.IsWindowShown() || g_commander.IsWindowShown()) return;
-    if (g_hHostWnd) {
-        SetTimer(g_hHostWnd, TIMER_RESUME_GAME, 150, nullptr);
-    } else {
-        ResumeSuspendedGame();
-    }
+    CloseHandle(h);
 }
 
 // If a previous run died while a game was frozen, unfreeze it now.
@@ -560,7 +543,7 @@ void EnforceModalForegroundIfNeeded() {
     // UI thread to a suspended process thread deadlocks the UI (v6.3.0
     // froze the whole PC this way). The overlay already owns foreground
     // before the freeze happens; if it somehow does not, leave it.
-    if (g_suspendedProc) return;
+    if (g_suspendedProc.load()) return;
     if (g_tray.IsMenuOpen() || g_commander.IsModalShellBusy()) return;
 
     HWND      modalHwnd = nullptr;
@@ -611,22 +594,24 @@ void OnFloatingSurfaceClosed() {
     if (g_overlay.IsWindowShown() || g_commander.IsWindowShown()) return;
     g_backdrop.Hide();
     g_toast.SetSuppressedByOverlay(false);
-    // Defer shield teardown (RawInput re-register, GameInput policy,
-    // DirectInput unacquire) and foreground restore until the close /
-    // backdrop fade animation has finished: doing them synchronously in
-    // FinishHide stalled the last animation frames (close stutter).
-    // Order is preserved in the timer: shield release first, then focus
-    // restore, so the game still sees the controller free on activation.
-    // Foreground restore must also wait until after the game resume:
-    // restoring focus to a still-frozen game deadlocks the UI thread
-    // (see EnforceModalForegroundIfNeeded).
-    if (g_suspendedProc) {
-        ScheduleResumeSuspendedGame();
+    // v6.3.7 serial close state machine. OnClosed fires after the exit
+    // animation has finished, so run teardown in one strict order with
+    // no overlapping timers (the old 150ms resume + 400ms shield timers
+    // raced: focus was restored to a just-resumed game before the shield
+    // was torn down, occasionally stalling the UI thread on exit):
+    //   1) tear down input shield while the game is still frozen
+    //   2) resume the game
+    //   3) next tick (16ms timer) restore foreground focus
+    g_deferShieldTeardown = false;
+    if (g_hHostWnd) KillTimer(g_hHostWnd, TIMER_SHIELD_DEFER);
+    if (g_input.GetShieldHwnd() != nullptr) {
+        g_input.SetForegroundShield(nullptr);
     }
-    if (g_input.GetShieldHwnd() != nullptr && g_hHostWnd) {
-        g_deferShieldTeardown = true;
-        SetTimer(g_hHostWnd, TIMER_SHIELD_DEFER, 400, nullptr);
-    } else if (!g_suspendedProc) {
+    ResumeSuspendedGame();
+    if (!g_suspendedProc.load() && g_hHostWnd) {
+        g_focusRestorePending = true;
+        SetTimer(g_hHostWnd, TIMER_RESUME_GAME, 16, nullptr);
+    } else if (!g_suspendedProc.load()) {
         MaybeRestorePreviousForeground();
     }
     UpdateTimersForCurrentState();
@@ -1177,13 +1162,20 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
                 case TIMER_RESUME_GAME:
                     KillTimer(hwnd, TIMER_RESUME_GAME);
-                    // A floating surface may have reopened since this was
-                    // scheduled; only unfreeze when nothing modal is up.
                     if (!g_overlay.IsWindowShown() && !g_commander.IsWindowShown()) {
-                        ResumeSuspendedGame();
-                        if (!g_suspendedProc) {
+                        if (g_focusRestorePending && !g_suspendedProc.load()) {
+                            g_focusRestorePending = false;
                             MaybeRestorePreviousForeground();
+                        } else {
+                            // Resume-retry path: unfreeze, then focus next tick.
+                            ResumeSuspendedGame();
+                            if (!g_suspendedProc.load()) {
+                                g_focusRestorePending = true;
+                                SetTimer(hwnd, TIMER_RESUME_GAME, 16, nullptr);
+                            }
                         }
+                    } else {
+                        g_focusRestorePending = false;
                     }
                     return 0;
 
@@ -1277,7 +1269,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     const bool wasTeardown = g_deferShieldTeardown;
                     g_deferShieldTeardown = false;
                     SyncForegroundShield(true);
-                    if (wasTeardown && !g_suspendedProc &&
+                    if (wasTeardown && !g_suspendedProc.load() &&
                         !g_overlay.IsWindowShown() && !g_commander.IsWindowShown()) {
                         MaybeRestorePreviousForeground();
                     }

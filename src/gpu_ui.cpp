@@ -1,4 +1,5 @@
 #include "gpu_ui.h"
+#include <dcompanimation.h>
 
 #include <dwmapi.h>
 #include <algorithm>
@@ -379,6 +380,75 @@ void GpuSurface::SetVisualScale(float sx, float sy) {
             dc->Commit();
         }
     }
+}
+
+
+namespace {
+// Cubic ease-out polynomial: f(t)=from+(to-from)*(1-(1-t/T)^3), t in seconds.
+IDCompositionAnimation* MakeEaseOutAnim(IDCompositionDevice* dev, double dur,
+                                        float from, float to) {
+    IDCompositionAnimation* anim = nullptr;
+    if (FAILED(dev->CreateAnimation(&anim)) || !anim) return nullptr;
+    const double d = to - from;
+    const double T = dur;
+    // Expand: from + d*(3t/T - 3t^2/T^2 + t^3/T^3)
+    anim->AddCubic(0.0, from,
+                   static_cast<float>(3.0 * d / T),
+                   static_cast<float>(-3.0 * d / (T * T)),
+                   static_cast<float>(d / (T * T * T)));
+    anim->End(dur, to);
+    return anim;
+}
+} // namespace
+
+bool GpuSurface::AnimateEnterExit(bool entering, float centerX, float centerY, float slideY) {
+    auto* dev = GpuEngine::Instance().DCompDevice();
+    if (!dev || !m_compVis) return false;
+    const double dur = entering ? 0.28 : 0.18;
+    const float opFrom = entering ? 0.0f : 1.0f;
+    const float opTo   = entering ? 1.0f : 0.0f;
+    const float scFrom = entering ? 0.94f : 1.0f;
+    const float scTo   = entering ? 1.0f : 0.94f;
+    const float oyFrom = entering ? slideY : 0.0f;
+    const float oyTo   = entering ? 0.0f : slideY;
+
+    IDCompositionScaleTransform* scale = nullptr;
+    if (FAILED(dev->CreateScaleTransform(&scale)) || !scale) return false;
+    scale->SetCenterX(centerX);
+    scale->SetCenterY(centerY);
+
+    IDCompositionAnimation* aOp = MakeEaseOutAnim(dev, dur, opFrom, opTo);
+    IDCompositionAnimation* aSx = MakeEaseOutAnim(dev, dur, scFrom, scTo);
+    IDCompositionAnimation* aSy = MakeEaseOutAnim(dev, dur, scFrom, scTo);
+    IDCompositionAnimation* aOy = MakeEaseOutAnim(dev, dur, oyFrom, oyTo);
+    IDCompositionEffectGroup* fx = nullptr;
+    bool ok = aOp && aSx && aSy && aOy &&
+              SUCCEEDED(dev->CreateEffectGroup(&fx)) && fx;
+    if (ok) {
+        scale->SetScaleX(aSx);
+        scale->SetScaleY(aSy);
+        fx->SetOpacity(aOp);
+        m_compVis->SetTransform(scale);
+        m_compVis->SetEffect(fx);
+        m_compVis->SetOffsetY(aOy);
+        ok = SUCCEEDED(dev->Commit());
+    }
+    SafeRelease(fx);
+    SafeRelease(aOp); SafeRelease(aSx); SafeRelease(aSy); SafeRelease(aOy);
+    SafeRelease(scale);
+    return ok;
+}
+
+void GpuSurface::ResetVisualTransform() {
+    auto* dev = GpuEngine::Instance().DCompDevice();
+    if (!dev || !m_compVis) return;
+    D2D_MATRIX_3X2_F mat{};
+    mat._11 = 1.0f; mat._22 = 1.0f;
+    m_compVis->SetTransform(mat);
+    m_compVis->SetEffect(nullptr);
+    m_compVis->SetOffsetX(0.0f);
+    m_compVis->SetOffsetY(0.0f);
+    dev->Commit();
 }
 
 bool GpuSurface::RebuildTargetBitmap() {

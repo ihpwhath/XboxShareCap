@@ -363,8 +363,8 @@ void PadCommanderWindow::Show() {
 
     if (!m_visible) {
         PositionOnActiveMonitor();
-        m_openSpring.Snap(0.0f);
-        m_openSpring.velocity = 1.8f;
+        m_openSpring.Snap(1.0f);
+        m_openSpring.velocity = 0.0f;
     }
 
     auto validSavedPath = [](const std::wstring& d) -> bool {
@@ -407,8 +407,12 @@ void PadCommanderWindow::Show() {
     m_fxSpring.Snap(1.0f);
     SyncPaneSprings(true);
 
+    m_openSpring.Snap(1.0f);
     Render();
     ShowWindow(m_hwnd, SW_SHOW);
+    m_compAnimActive = m_surf.AnimateEnterExit(true, m_surf.Width() * 0.5f,
+                                               m_surf.Height() * 0.5f, -S(14.0f));
+    m_compAnimEndMs = GetTickCount64() + 280;
     ForceForegroundWindow(m_hwnd);
     SetAnimating(true);
 }
@@ -419,7 +423,12 @@ void PadCommanderWindow::Hide() {
     m_closeStartMs      = GetTickCount64();
     m_menuOpen          = false;
     m_menuSpring.target = 0.0f;
-    m_openSpring.target = 0.0f;
+    m_openSpring.Snap(1.0f);
+    Render();
+    m_compAnimActive = m_surf.AnimateEnterExit(false, m_surf.Width() * 0.5f,
+                                               m_surf.Height() * 0.5f, -S(14.0f));
+    m_compAnimEndMs = GetTickCount64() + 180;
+    if (!m_compAnimActive) m_openSpring.target = 0.0f;
     SetAnimating(true);
 }
 
@@ -434,6 +443,8 @@ void PadCommanderWindow::FinishHide() {
     m_closing  = false;
     m_menuOpen = false;
     m_hover    = {-1, 0, -1};
+    m_compAnimActive = false;
+    m_surf.ResetVisualTransform();
     ShowWindow(m_hwnd, SW_HIDE);
     if (m_cb.onClosed) m_cb.onClosed();
 }
@@ -462,6 +473,21 @@ void PadCommanderWindow::StepAnimation() {
     const float dt = m_clock.Tick();
     bool moving = false;
 
+    if (m_closing && m_compAnimActive) {
+        if (GetTickCount64() < m_compAnimEndMs) return;
+        m_compAnimActive = false;
+        m_surf.ResetVisualTransform();
+        const bool padHeld = (m_cb.areGamepadButtonsDown && m_cb.areGamepadButtonsDown());
+        if (padHeld && (GetTickCount64() - m_closeStartMs < 420)) return;
+        FinishHide();
+        return;
+    }
+    if (!m_closing && m_compAnimActive) {
+        if (GetTickCount64() < m_compAnimEndMs) return;
+        m_compAnimActive = false;
+        m_surf.ResetVisualTransform();
+        Render();
+    }
     if (m_closing) {
         moving |= m_openSpring.Step(dt, 0.16f, 0.96f);
         if (m_openSpring.value <= 0.02f) {
@@ -475,7 +501,7 @@ void PadCommanderWindow::StepAnimation() {
             return;
         }
     } else {
-        moving |= m_openSpring.Step(dt, 0.28f, 0.80f);
+        m_openSpring.Snap(1.0f);
     }
 
     for (int i = 0; i < 2; ++i) {

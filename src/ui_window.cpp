@@ -1097,5 +1097,12 @@ void SettingsWindow::Render() {
         Gfx::DrawTextStr(dc, m_surf, L"隐藏到托盘", m_fmtBtn, bx, by, bw, bh, Theme::WithAlpha(Theme::CyberInk, alpha));
     }
 
+    // v6.3.7 small version label, bottom-right corner
+    {
+        std::wstring ver = std::wstring(L"v") + APP_VERSION;
+        Gfx::DrawTextStr(dc, m_surf, ver, m_fmtMicro,
+                         px + pw - S(76.0f), py + ph - S(18.0f), S(62.0f), S(14.0f),
+                         Theme::WithAlpha(Theme::TextMuted, 0.85f * alpha));
+    }
     m_surf.EndDraw();
 }

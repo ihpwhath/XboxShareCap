@@ -159,6 +159,12 @@ public:
     bool Attach(HWND hwnd, int width, int height);
     bool EnsureSize(int width, int height);
     void SetVisualScale(float sx, float sy);
+    // v6.3.7: compositor-driven enter/exit (DirectComposition keyframe
+    // animations on opacity / offset / scale). The caller renders one
+    // static frame; DWM interpolates on the compositor, so the UI thread
+    // does zero per-frame redraw during the transition.
+    bool AnimateEnterExit(bool entering, float centerX, float centerY, float slideY);
+    void ResetVisualTransform();
     void Release();
 
     ID2D1DeviceContext* BeginDraw();
