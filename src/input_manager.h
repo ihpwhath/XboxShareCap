@@ -78,6 +78,7 @@ private:
 
     void AcquireDirectInputShield(HWND shieldHwnd);
     void ReleaseDirectInputShield();
+    void DropDirectInputCache();
     void ShutdownDirectInput();
 
     void InitXInput();

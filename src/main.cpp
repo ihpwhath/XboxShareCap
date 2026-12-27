@@ -323,6 +323,25 @@ bool SuspendForegroundGame(bool* hadTarget = nullptr) {
         return true;
     }
 
+    // Only freeze a window that (nearly) covers its monitor: a fullscreen /
+    // borderless game. Windowed desktop apps are never frozen -- freezing
+    // the foreground app on the desktop also stalled the overlay entrance
+    // (AttachThreadInput to a suspended thread, DWM holding its frame).
+    {
+        HWND fg = GetForegroundWindow();
+        RECT wr{};
+        if (!fg || !GetWindowRect(fg, &wr)) return false;
+        HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
+        const int monW = mi.rcMonitor.right - mi.rcMonitor.left;
+        const int monH = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        const int winW = wr.right - wr.left;
+        const int winH = wr.bottom - wr.top;
+        if (winW < monW * 98 / 100 || winH < monH * 98 / 100) return false;
+    }
+
     ForegroundTargetInfo target = CaptureForegroundTarget();
     if (target.pid == 0 || !target.killable) return false;
     if (_wcsicmp(target.exeName.c_str(), L"XboxShareCap.exe") == 0) return false;
@@ -470,9 +489,30 @@ HWND GetDesiredShieldWindow() {
     return nullptr;
 }
 
-void SyncForegroundShield() {
+void SyncForegroundShield(bool force = false) {
     HWND desired = GetDesiredShieldWindow();
     if (desired != g_input.GetShieldHwnd()) {
+        // Entrance-animation guard: setting the shield up (RawInput
+        // re-register, GameInput policy, DirectInput enumerate/acquire)
+        // runs on the UI thread and used to land exactly on the first
+        // overlay frames, making the entrance stutter (v6.2/v6.3).
+        // The game is frozen meanwhile (or this is the desktop), and pad
+        // navigation polls XInput directly, so deferring the shield by
+        // ~450ms costs nothing and lets the spring settle first.
+        if (desired != nullptr && !force && g_hHostWnd) {
+            ULONGLONG showTick = 0;
+            if (g_commander.IsVisible())    showTick = g_commander.GetShowTickMs();
+            else if (g_overlay.IsVisible()) showTick = g_overlay.GetShowTickMs();
+            const ULONGLONG nowMs = GetTickCount64();
+            if (showTick != 0 && nowMs - showTick < 450) {
+                SetTimer(g_hHostWnd, TIMER_SHIELD_DEFER,
+                         static_cast<UINT>(450 - (nowMs - showTick)), nullptr);
+                return;
+            }
+        }
+        if (desired == nullptr && g_hHostWnd) {
+            KillTimer(g_hHostWnd, TIMER_SHIELD_DEFER);
+        }
         if (desired != nullptr && g_input.GetShieldHwnd() == nullptr) {
             g_input.ResetOverlayNavState();
             g_escWasDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
@@ -812,8 +852,8 @@ void OpenFileManager() {
     g_input.ResetOverlayNavState();
     g_escWasDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
 
+    g_backdrop.ShowOnMonitor(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST), g_commander.GetHwnd());
     g_commander.Show();
-    g_backdrop.ShowOnMonitor(g_commander.GetActiveMonitor(), g_commander.GetHwnd());
 
     if (fromOverlay) {
         g_suppressFocusReturn = true;
@@ -845,8 +885,8 @@ void ToggleOverlay() {
         g_overlay.SetRecordingState(g_isRecording, g_recStartMs);
         g_toast.SetSuppressedByOverlay(true);
         PlayHapticIfEnabled(HapticCue::Tick);
+        g_backdrop.ShowOnMonitor(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST), g_overlay.GetHwnd());
         g_overlay.Show();
-        g_backdrop.ShowOnMonitor(g_overlay.GetActiveMonitor(), g_overlay.GetHwnd());
     }
     UpdateTimersForCurrentState();
 }
@@ -1130,17 +1170,16 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                         g_input.MaintainForegroundShield();
                     }
 
-                    if (g_input.GetShieldHwnd() == nullptr) {
-                        KillTimer(hwnd, TIMER_OVERLAY_POLL);
-                        return 0;
-                    }
-
                     const bool cmdVis = g_commander.IsVisible();
                     const bool ovVis  = g_overlay.IsVisible();
                     const bool uiVis  = (!cmdVis && !ovVis && g_ui.IsVisible() &&
                                          GetForegroundWindow() == g_ui.GetHwnd());
 
                     if (!cmdVis && !ovVis && !uiVis) {
+                        if (g_input.GetShieldHwnd() == nullptr) {
+                            KillTimer(hwnd, TIMER_OVERLAY_POLL);
+                            return 0;
+                        }
                         // Closing button-release guard active: keep shield locked without dispatching new actions
                         g_input.PollOverlayNav();
                         return 0;
@@ -1170,6 +1209,11 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     }
                     return 0;
                 }
+
+                case TIMER_SHIELD_DEFER:
+                    KillTimer(hwnd, TIMER_SHIELD_DEFER);
+                    SyncForegroundShield(true);
+                    return 0;
 
                 case TIMER_OVERLAY_SHOT:
                     KillTimer(hwnd, TIMER_OVERLAY_SHOT);
@@ -1255,7 +1299,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     SuspendForegroundGame();
                     g_toast.SetSuppressedByOverlay(true);
                     g_overlay.ShowShutdownConfirm();
-                    g_backdrop.ShowOnMonitor(g_overlay.GetActiveMonitor(), g_overlay.GetHwnd());
+                    g_backdrop.ShowOnMonitor(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST), g_overlay.GetHwnd());
                     UpdateTimersForCurrentState();
                     return 0;
                 case IDM_TRAY_AUTOSTART: {

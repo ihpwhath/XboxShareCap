@@ -383,7 +383,6 @@ void InputManager::ShutdownRawInput() {
 }
 
 void InputManager::AcquireDirectInputShield(HWND shieldHwnd) {
-    ReleaseDirectInputShield();
     if (!shieldHwnd || !IsWindow(shieldHwnd)) return;
 
     if (!m_dinput) {
@@ -404,36 +403,54 @@ void InputManager::AcquireDirectInputShield(HWND shieldHwnd) {
         }
     }
 
-    struct EnumCtx {
-        IDirectInput8W*                    dinput;
-        HWND                               hwnd;
-        std::vector<IDirectInputDevice8W*>* out;
-    } ctx{ m_dinput, shieldHwnd, &m_diDevices };
+    // Enumerate + create devices once and cache them: EnumDevices /
+    // CreateDevice on every overlay open ran on the UI thread right at
+    // the entrance animation and made it stutter. Per open we now only
+    // SetCooperativeLevel + Acquire; per close only Unacquire. The cache
+    // is dropped on device change / reinitialize / shutdown.
+    if (m_diDevices.empty()) {
+        struct EnumCtx {
+            IDirectInput8W*                    dinput;
+            std::vector<IDirectInputDevice8W*>* out;
+        } ctx{ m_dinput, &m_diDevices };
 
-    m_dinput->EnumDevices(
-        DI8DEVCLASS_GAMECTRL,
-        [](LPCDIDEVICEINSTANCEW lpddi, LPVOID pvRef) -> BOOL {
-            auto* c = static_cast<EnumCtx*>(pvRef);
-            if (!c || !c->dinput || !lpddi) return DIENUM_STOP;
+        m_dinput->EnumDevices(
+            DI8DEVCLASS_GAMECTRL,
+            [](LPCDIDEVICEINSTANCEW lpddi, LPVOID pvRef) -> BOOL {
+                auto* c = static_cast<EnumCtx*>(pvRef);
+                if (!c || !c->dinput || !lpddi) return DIENUM_STOP;
 
-            IDirectInputDevice8W* dev = nullptr;
-            if (FAILED(c->dinput->CreateDevice(lpddi->guidInstance, &dev, nullptr)) || !dev) {
+                IDirectInputDevice8W* dev = nullptr;
+                if (FAILED(c->dinput->CreateDevice(lpddi->guidInstance, &dev, nullptr)) || !dev) {
+                    return DIENUM_CONTINUE;
+                }
+                if (SUCCEEDED(dev->SetDataFormat(&c_dfDIJoystick2))) {
+                    c->out->push_back(dev);
+                } else {
+                    dev->Release();
+                }
                 return DIENUM_CONTINUE;
-            }
-            if (SUCCEEDED(dev->SetDataFormat(&c_dfDIJoystick2)) &&
-                SUCCEEDED(dev->SetCooperativeLevel(c->hwnd, DISCL_EXCLUSIVE | DISCL_FOREGROUND))) {
-                dev->Acquire();
-                c->out->push_back(dev);
-            } else {
-                dev->Release();
-            }
-            return DIENUM_CONTINUE;
-        },
-        &ctx,
-        DIEDFL_ATTACHEDONLY);
+            },
+            &ctx,
+            DIEDFL_ATTACHEDONLY);
+    }
+
+    for (auto* dev : m_diDevices) {
+        if (!dev) continue;
+        if (SUCCEEDED(dev->SetCooperativeLevel(shieldHwnd, DISCL_EXCLUSIVE | DISCL_FOREGROUND))) {
+            dev->Acquire();
+        }
+    }
 }
 
 void InputManager::ReleaseDirectInputShield() {
+    // Unacquire only; devices stay cached for the next open (see above).
+    for (auto* dev : m_diDevices) {
+        if (dev) dev->Unacquire();
+    }
+}
+
+void InputManager::DropDirectInputCache() {
     for (auto* dev : m_diDevices) {
         if (dev) {
             dev->Unacquire();
@@ -444,7 +461,7 @@ void InputManager::ReleaseDirectInputShield() {
 }
 
 void InputManager::ShutdownDirectInput() {
-    ReleaseDirectInputShield();
+    DropDirectInputCache();
     if (m_dinput) {
         m_dinput->Release();
         m_dinput = nullptr;
@@ -590,6 +607,7 @@ void InputManager::HandleRawInput(HRAWINPUT hRawInput) {
 }
 
 void InputManager::HandleDeviceChange(WPARAM wParam, HANDLE hDevice) {
+    DropDirectInputCache();
     if (wParam == GIDC_REMOVAL) {
         auto it = m_hidCache.find(hDevice);
         if (it != m_hidCache.end()) {

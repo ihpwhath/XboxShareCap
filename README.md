@@ -6,7 +6,7 @@
 
 *单文件 `0.68 MB` · 纯原生 C++20 / Direct2D 144Hz GPU 渲染 · 100% 离线零遥测 · 绿色免安装*
 
-[![Release](https://img.shields.io/badge/Release-v6.3.0-FCEE0A?style=flat-square&logo=github&logoColor=000)](https://github.com/ihpwhath/XboxShareCap/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v6.3.1-FCEE0A?style=flat-square&logo=github&logoColor=000)](https://github.com/ihpwhath/XboxShareCap/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-LTSC%20%2F%20x64-00F0FF?style=flat-square&logo=windows11&logoColor=000)](#快速上手)
 [![Engine](https://img.shields.io/badge/GPU-Direct2D%20%2B%20DirectComposition-FF344E?style=flat-square)](#核心特性)
 [![Size](https://img.shields.io/badge/Single%20EXE-0.68%20MB%20Offline-180A10?style=flat-square)](#快速上手)
@@ -51,7 +51,7 @@
   - **为什么不用焦点隔离**：大多数游戏用 XInput 读手柄，而 XInput 没有前台独占模式，后台照样能轮询到手柄输入；靠抢焦点、RawInput、GameInput、DirectInput 都拦不住（v6.2 已实测无效）。
   - **浮层打开即冻结游戏**：按下西瓜键呼出 **Kiroshi 浮层** 或打开 **PadCommander 双栏文件管理** 时，前台游戏进程会被挂起冻结，手柄输入只作用于浮层；关闭浮层后自动恢复游戏。零注入、零驱动，仍是绿色单文件。冻结期间游戏画面与声音会停住，联机游戏冻久了可能掉线；以管理员权限运行或带强反作弊保护的游戏可能拒绝冻结，此时浮层照常打开但游戏不会被拦住。
   - **防冻死保护**：冻结时会在 `%TEMP%` 写一份恢复记录；若本软件崩溃或被强杀，下次启动会自动把游戏恢复（恢复前会核对进程创建时间与文件名，不会误恢复别的进程）。正常退出、关机、睡眠唤醒也会自动恢复。
-  - **动画更顺**：游戏冻结后不再抢 GPU/CPU，浮层动画更流畅；同时把 v6.2 每 16ms 在界面线程跑的隔离维护降到约 4Hz，不再卡住动画帧。
+  - **动画更顺**：游戏冻结后不再抢 GPU/CPU，浮层动画更流畅；同时把 v6.2 每 16ms 在界面线程跑的隔离维护降到约 4Hz，输入隔离初始化延到入场动画结束后、DirectInput 设备改为缓存复用，不再卡住动画帧。冻结只针对全屏/无边框游戏，桌面窗口应用不会被冻。
   - **真静默开机自启动**：三重自启保障（`HKCU\Run` + `StartupApproved` 自动解锁 + 启动文件夹快捷方式回退 + 管理员权限自动注册登录计划任务），开机静默驻留托盘不弹窗；移动 `.exe` 位置自动自愈路径。
 
 ---
@@ -62,9 +62,9 @@
 2. 双击运行，首次启动自动打开 **Cyberdeck 设置面板**：可按需开启 **长按分享键录屏**、**开机自动启动**、**灵动岛提示**、**手柄触觉反馈**，完成后点击「隐藏到托盘」即可常驻后台。
 3. 截图与录屏通过触发 **NVIDIA App / GeForce Experience** 游戏内覆盖层快捷键实现（默认 `Alt+F1` 截图、`Alt+F9` 录屏），请确保 NVIDIA 覆盖层处于开启状态。
 
-> **v6.3.0 文件校验（Personal Xbox Icon Edition）**
+> **v6.3.1 文件校验（Personal Xbox Icon Edition）**
 > - 文件大小：`709,632 bytes`（约 `0.68 MiB`）
-> - `SHA-256`：`5346c4aad3607a5c0d1030f00a56aeb48c62d06ca62f9e7b79beb37e50bd93d6`
+> - `SHA-256`：`858022eab76e874de3d448f8a904d148624079c6efe0789650b8cb58a63dbd93`
 
 ---
 
